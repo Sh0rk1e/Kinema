@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import {
   BoneRestData,
-  HumanoidBoneKey,
+  HAND,
+  HandTrack,
+  RigBoneKey,
   MP,
   PoseFrame,
   PoseLandmark,
@@ -88,7 +90,7 @@ function basisQuaternion(
  * Resets all mapped bones back to their captured rest pose.
  */
 export function resetRigToRestPose(
-  restData: Partial<Record<HumanoidBoneKey, BoneRestData>>
+  restData: Partial<Record<RigBoneKey, BoneRestData>>
 ): void {
   for (const data of Object.values(restData)) {
     if (!data) continue;
@@ -217,7 +219,7 @@ export class MotionRetargeter {
    */
   public applyPose(
     root: THREE.Object3D,
-    restData: Partial<Record<HumanoidBoneKey, BoneRestData>>,
+    restData: Partial<Record<RigBoneKey, BoneRestData>>,
     frame: PoseFrame,
     settings: RetargetSettings,
     worldRoot?: THREE.Object3D
@@ -326,19 +328,15 @@ export class MotionRetargeter {
       indices.every((i) => getVisibility(w[i]) >= thresh);
 
     // Helper: orient a bone so its restWorldDir aligns with targetWorldDir
-    const alignBone = (
-      key: HumanoidBoneKey,
-      fromIdx: number,
-      toIdx: number,
+    const alignDirection = (
+      key: RigBoneKey,
+      from: THREE.Vector3,
+      to: THREE.Vector3,
       slerpFactor = alpha
     ) => {
       const data = restData[key];
       if (!data || !data.restWorldDir) return;
-      if (!visOk(fromIdx, toIdx)) return;
-
-      pt(fromIdx, _vA);
-      pt(toIdx, _vB);
-      _vDir.subVectors(_vB, _vA);
+      _vDir.subVectors(to, from);
       if (_vDir.lengthSq() < 1e-6) return;
       _vDir.normalize();
 
@@ -363,6 +361,18 @@ export class MotionRetargeter {
 
       data.bone.quaternion.slerp(_qTargetLocal, slerpFactor);
       data.bone.updateMatrixWorld(false);
+    };
+
+    const alignBone = (
+      key: RigBoneKey,
+      fromIdx: number,
+      toIdx: number,
+      slerpFactor = alpha
+    ) => {
+      if (!visOk(fromIdx, toIdx)) return;
+      pt(fromIdx, _vA);
+      pt(toIdx, _vB);
+      alignDirection(key, _vA, _vB, slerpFactor);
     };
 
     // --- 1. HIPS (Pelvis orientation; world translation handled on worldRoot) ---
@@ -438,7 +448,7 @@ export class MotionRetargeter {
             )
           );
         }
-        const applyTorsoBone = (key: HumanoidBoneKey, blend: number) => {
+        const applyTorsoBone = (key: RigBoneKey, blend: number) => {
           const data = restData[key];
           if (!data) return;
           _qTargetWorld.multiplyQuaternions(spineBasis, data.restWorldQuaternion);
@@ -510,6 +520,41 @@ export class MotionRetargeter {
     alignBone('rightLowerArm', R_ELBOW, R_WRIST);
     alignBone('rightHand', R_WRIST, R_INDEX, alpha * 0.7);
 
+    // --- 4b. HANDS & FINGERS (optional; only mapped rig bones are touched) ---
+    const applyTrackedHand = (hand: HandTrack) => {
+      if (hand.confidence < thresh || hand.handedness === 'Unknown') return;
+      const points = hand.worldLandmarks.length >= 21 ? hand.worldLandmarks : hand.landmarks;
+      if (points.length < 21) return;
+      const sourceSide = hand.handedness === 'Left' ? 'left' : 'right';
+      const side = mirror ? (sourceSide === 'left' ? 'right' : 'left') : sourceSide;
+      const fingerDefs: Array<{ name: string; indices: [number, number, number, number] }> = [
+        { name: 'Thumb', indices: [HAND.THUMB_CMC, HAND.THUMB_MCP, HAND.THUMB_IP, HAND.THUMB_TIP] },
+        { name: 'Index', indices: [HAND.INDEX_MCP, HAND.INDEX_PIP, HAND.INDEX_DIP, HAND.INDEX_TIP] },
+        { name: 'Middle', indices: [HAND.MIDDLE_MCP, HAND.MIDDLE_PIP, HAND.MIDDLE_DIP, HAND.MIDDLE_TIP] },
+        { name: 'Ring', indices: [HAND.RING_MCP, HAND.RING_PIP, HAND.RING_DIP, HAND.RING_TIP] },
+        { name: 'Pinky', indices: [HAND.PINKY_MCP, HAND.PINKY_PIP, HAND.PINKY_DIP, HAND.PINKY_TIP] },
+      ];
+      const segments = ['Proximal', 'Intermediate', 'Distal'];
+      const wrist = points[HAND.WRIST];
+      const middle = points[HAND.MIDDLE_MCP];
+      if (wrist && middle) {
+        landmarkToThree(wrist, mirror, _vA);
+        landmarkToThree(middle, mirror, _vB);
+        alignDirection(`${side}Hand` as RigBoneKey, _vA, _vB, alpha * 0.7);
+      }
+      for (const finger of fingerDefs) {
+        for (let i = 0; i < 3; i++) {
+          const from = points[finger.indices[i]];
+          const to = points[finger.indices[i + 1]];
+          if (!from || !to) continue;
+          landmarkToThree(from, mirror, _vA);
+          landmarkToThree(to, mirror, _vB);
+          alignDirection(`${side}${finger.name}${segments[i]}` as RigBoneKey, _vA, _vB, alpha * 0.8);
+        }
+      }
+    };
+    for (const hand of frame.hands ?? []) applyTrackedHand(hand);
+
     // --- 5. LEGS (optional toggle for upper-body webcam setups) ---
     if (settings.lowerBody) {
       alignBone('leftUpperLeg', L_HIP, L_KNEE);
@@ -521,7 +566,7 @@ export class MotionRetargeter {
       alignBone('rightFoot', R_ANKLE, R_FOOT, alpha * 0.75);
     } else {
       // Smoothly return legs to rest pose when lower-body tracking is disabled
-      const legKeys: HumanoidBoneKey[] = [
+      const legKeys: RigBoneKey[] = [
         'leftUpperLeg',
         'leftLowerLeg',
         'leftFoot',

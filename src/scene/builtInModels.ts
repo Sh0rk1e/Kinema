@@ -152,6 +152,21 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     const hand = makeBone(`${side}Hand`, lowerArm, 0, -0.26, 0);
     const handGeo = new THREE.BoxGeometry(0.048, 0.09, 0.068);
     addMesh(hand, handGeo, secondaryMat, 0, -0.045, 0.01);
+
+    // Small articulated finger chains make the built-in rigs useful for hand tracking too.
+    const makeFinger = (finger: 'Thumb' | 'Index' | 'Middle' | 'Ring' | 'Pinky', x: number, z: number) => {
+      const proximal = makeBone(`${side}${finger}Proximal`, hand, x, -0.08, z);
+      addMesh(proximal, new THREE.CapsuleGeometry(0.012, 0.045, 5, 8), primaryMat, 0, -0.03, 0);
+      const intermediate = makeBone(`${side}${finger}Intermediate`, proximal, 0, -0.06, 0);
+      addMesh(intermediate, new THREE.CapsuleGeometry(0.010, 0.038, 5, 8), primaryMat, 0, -0.025, 0);
+      const distal = makeBone(`${side}${finger}Distal`, intermediate, 0, -0.05, 0);
+      addMesh(distal, new THREE.CapsuleGeometry(0.009, 0.03, 5, 8), secondaryMat, 0, -0.02, 0);
+    };
+    makeFinger('Thumb', sign * 0.055, 0.025);
+    makeFinger('Index', sign * 0.028, 0.035);
+    makeFinger('Middle', sign * 0.009, 0.042);
+    makeFinger('Ring', sign * -0.010, 0.035);
+    makeFinger('Pinky', sign * -0.027, 0.025);
   };
 
   buildArm('Left', 1);

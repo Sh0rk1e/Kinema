@@ -55,6 +55,19 @@ export type HumanoidBoneKey =
   | 'rightLowerLeg'
   | 'rightFoot';
 
+export type FingerName = 'Thumb' | 'Index' | 'Middle' | 'Ring' | 'Pinky';
+export type FingerSegment = 'Proximal' | 'Intermediate' | 'Distal';
+export type FingerBoneKey = `${'left' | 'right'}${FingerName}${FingerSegment}`;
+export type RigBoneKey = HumanoidBoneKey | FingerBoneKey;
+
+export const FINGER_BONE_KEYS = (['left', 'right'] as const).flatMap((side) =>
+  (['Thumb', 'Index', 'Middle', 'Ring', 'Pinky'] as const).flatMap((finger) =>
+    (['Proximal', 'Intermediate', 'Distal'] as const).map(
+      (segment) => `${side}${finger}${segment}` as FingerBoneKey
+    )
+  )
+);
+
 export interface BoneRestData {
   bone: THREE.Object3D;
   restLocalQuaternion: THREE.Quaternion;
@@ -65,7 +78,7 @@ export interface BoneRestData {
   restWorldDir: THREE.Vector3 | null;
 }
 
-export type BoneMapping = Partial<Record<HumanoidBoneKey, string>>;
+export type BoneMapping = Partial<Record<RigBoneKey, string>>;
 
 export interface RetargetSettings {
   mirror: boolean;
@@ -119,6 +132,10 @@ export const HUMANOID_BONE_LABELS: Record<HumanoidBoneKey, string> = {
 };
 
 export const HUMANOID_BONE_KEYS = Object.keys(HUMANOID_BONE_LABELS) as HumanoidBoneKey[];
+export const ALL_RIG_BONE_KEYS: RigBoneKey[] = [
+  ...HUMANOID_BONE_KEYS,
+  ...FINGER_BONE_KEYS,
+];
 
 /** MediaPipe Pose 33 landmark indices */
 export const MP = {
@@ -208,3 +225,12 @@ export const HAND_CONNECTIONS: Array<[number, number]> = [
   [0, 17], [17, 18], [18, 19], [19, 20],
   [5, 9], [9, 13], [13, 17],
 ];
+
+export const HAND = {
+  WRIST: 0,
+  THUMB_CMC: 1, THUMB_MCP: 2, THUMB_IP: 3, THUMB_TIP: 4,
+  INDEX_MCP: 5, INDEX_PIP: 6, INDEX_DIP: 7, INDEX_TIP: 8,
+  MIDDLE_MCP: 9, MIDDLE_PIP: 10, MIDDLE_DIP: 11, MIDDLE_TIP: 12,
+  RING_MCP: 13, RING_PIP: 14, RING_DIP: 15, RING_TIP: 16,
+  PINKY_MCP: 17, PINKY_PIP: 18, PINKY_DIP: 19, PINKY_TIP: 20,
+} as const;

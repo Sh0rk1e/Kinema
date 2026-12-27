@@ -2,7 +2,10 @@ import * as THREE from 'three';
 import {
   BoneMapping,
   BoneRestData,
+  FingerBoneKey,
   HumanoidBoneKey,
+  ALL_RIG_BONE_KEYS,
+  RigBoneKey,
   HUMANOID_BONE_KEYS,
 } from './types';
 
@@ -173,10 +176,24 @@ const BONE_PATTERNS: Record<HumanoidBoneKey, RegExp[]> = {
   ],
 };
 
+function fingerPatterns(key: FingerBoneKey): RegExp[] {
+  const side = key.startsWith('left') ? 'left' : 'right';
+  const sideShort = side[0];
+  const rest = key.slice(side.length);
+  const finger = rest.replace(/Proximal|Intermediate|Distal$/, '').toLowerCase();
+  const segment = rest.endsWith('Proximal') ? '1' : rest.endsWith('Intermediate') ? '2' : '3';
+  const segmentWord = segment === '1' ? 'proximal|metacarpal' : segment === '2' ? 'intermediate|proximal' : 'distal|tip';
+  return [
+    new RegExp(`^(mixamorig[:_]?)?${side}hand${finger}${segment}$`, 'i'),
+    new RegExp(`^${finger}[._-]?0?${segment}[._-]?${sideShort}$`, 'i'),
+    new RegExp(`^${side}${finger}(?:${segmentWord})$`, 'i'),
+  ];
+}
+
 /**
  * Primary child mapping so we can accurately determine each bone's rest direction vector.
  */
-export const BONE_CHILD_HINT: Partial<Record<HumanoidBoneKey, HumanoidBoneKey>> = {
+export const BONE_CHILD_HINT: Partial<Record<RigBoneKey, RigBoneKey>> = {
   hips: 'spine',
   spine: 'chest',
   chest: 'neck',
@@ -219,8 +236,8 @@ export function autoMapBones(availableBoneNames: string[]): BoneMapping {
   const mapping: BoneMapping = {};
   const used = new Set<string>();
 
-  for (const key of HUMANOID_BONE_KEYS) {
-    const patterns = BONE_PATTERNS[key];
+  for (const key of ALL_RIG_BONE_KEYS) {
+    const patterns = (BONE_PATTERNS as Partial<Record<RigBoneKey, RegExp[]>>)[key] ?? fingerPatterns(key as FingerBoneKey);
     for (const pattern of patterns) {
       const match = availableBoneNames.find((name) => {
         if (used.has(name)) return false;
@@ -253,11 +270,11 @@ export function captureRestPose(
   root: THREE.Object3D,
   boneMap: Map<string, THREE.Object3D>,
   mapping: BoneMapping
-): Partial<Record<HumanoidBoneKey, BoneRestData>> {
+): Partial<Record<RigBoneKey, BoneRestData>> {
   root.updateMatrixWorld(true);
-  const restData: Partial<Record<HumanoidBoneKey, BoneRestData>> = {};
+  const restData: Partial<Record<RigBoneKey, BoneRestData>> = {};
 
-  for (const key of HUMANOID_BONE_KEYS) {
+  for (const key of ALL_RIG_BONE_KEYS) {
     const boneName = mapping[key];
     if (!boneName) continue;
     const bone = boneMap.get(boneName);
@@ -279,7 +296,7 @@ export function captureRestPose(
   }
 
   // Compute rest world direction vectors pointing toward primary child
-  for (const key of HUMANOID_BONE_KEYS) {
+  for (const key of ALL_RIG_BONE_KEYS) {
     const data = restData[key];
     if (!data) continue;
 
