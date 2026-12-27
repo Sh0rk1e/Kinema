@@ -150,23 +150,30 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     }
 
     const hand = makeBone(`${side}Hand`, lowerArm, 0, -0.26, 0);
-    const handGeo = new THREE.BoxGeometry(0.048, 0.09, 0.068);
-    addMesh(hand, handGeo, secondaryMat, 0, -0.045, 0.01);
+    const handGeo = new THREE.BoxGeometry(0.105, 0.13, 0.115);
+    addMesh(hand, handGeo, secondaryMat, 0, -0.065, 0.02);
 
     // Small articulated finger chains make the built-in rigs useful for hand tracking too.
-    const makeFinger = (finger: 'Thumb' | 'Index' | 'Middle' | 'Ring' | 'Pinky', x: number, z: number) => {
+    const makeFinger = (
+      finger: 'Thumb' | 'Index' | 'Middle' | 'Ring' | 'Pinky',
+      x: number,
+      z: number,
+      lengths: [number, number, number],
+      bendX = 0
+    ) => {
+      const [proximalLength, intermediateLength, distalLength] = lengths;
       const proximal = makeBone(`${side}${finger}Proximal`, hand, x, -0.08, z);
-      addMesh(proximal, new THREE.CapsuleGeometry(0.012, 0.045, 5, 8), primaryMat, 0, -0.03, 0);
-      const intermediate = makeBone(`${side}${finger}Intermediate`, proximal, 0, -0.06, 0);
-      addMesh(intermediate, new THREE.CapsuleGeometry(0.010, 0.038, 5, 8), primaryMat, 0, -0.025, 0);
-      const distal = makeBone(`${side}${finger}Distal`, intermediate, 0, -0.05, 0);
-      addMesh(distal, new THREE.CapsuleGeometry(0.009, 0.03, 5, 8), secondaryMat, 0, -0.02, 0);
+      addMesh(proximal, new THREE.CapsuleGeometry(0.012, proximalLength, 5, 8), primaryMat, 0, -proximalLength / 2, 0);
+      const intermediate = makeBone(`${side}${finger}Intermediate`, proximal, bendX, -proximalLength, 0.008);
+      addMesh(intermediate, new THREE.CapsuleGeometry(0.010, intermediateLength, 5, 8), primaryMat, 0, -intermediateLength / 2, 0);
+      const distal = makeBone(`${side}${finger}Distal`, intermediate, bendX * 0.45, -intermediateLength, 0.004);
+      addMesh(distal, new THREE.CapsuleGeometry(0.009, distalLength, 5, 8), secondaryMat, 0, -distalLength / 2, 0);
     };
-    makeFinger('Thumb', sign * 0.055, 0.025);
-    makeFinger('Index', sign * 0.028, 0.035);
-    makeFinger('Middle', sign * 0.009, 0.042);
-    makeFinger('Ring', sign * -0.010, 0.035);
-    makeFinger('Pinky', sign * -0.027, 0.025);
+    makeFinger('Thumb', sign * 0.062, 0.045, [0.042, 0.034, 0.026], sign * -0.024);
+    makeFinger('Index', sign * 0.033, 0.070, [0.060, 0.047, 0.034], sign * -0.004);
+    makeFinger('Middle', sign * 0.011, 0.078, [0.068, 0.052, 0.038]);
+    makeFinger('Ring', sign * -0.012, 0.070, [0.062, 0.048, 0.035], sign * 0.003);
+    makeFinger('Pinky', sign * -0.034, 0.055, [0.052, 0.041, 0.030], sign * 0.007);
   };
 
   buildArm('Left', 1);
