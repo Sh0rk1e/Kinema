@@ -1,0 +1,183 @@
+import * as THREE from 'three';
+
+export interface PoseLandmark {
+  x: number;
+  y: number;
+  z: number;
+  visibility?: number;
+}
+
+export interface PoseFrame {
+  landmarks: PoseLandmark[];      // Normalized 2D+Z image coordinates [0..1]
+  worldLandmarks: PoseLandmark[]; // Metric 3D coordinates centered at hip midpoint (Y down in MediaPipe)
+  timestamp: number;
+  /** Optional explicit 3D world-space root position (Three.js Y-up meters). */
+  rootPosition?: { x: number; y: number; z: number };
+  /** Optional explicit world-space yaw rotation in radians around +Y. */
+  rootYaw?: number;
+}
+
+export type InputSourceMode = 'demo' | 'webcam' | 'phone' | 'video';
+
+export type BuiltInModelId = 'human' | 'cyber';
+
+export type DemoMotionId = 'wave' | 'jacks' | 'squat' | 'walk' | 'taichi';
+
+export type HumanoidBoneKey =
+  | 'hips'
+  | 'spine'
+  | 'chest'
+  | 'neck'
+  | 'head'
+  | 'leftUpperArm'
+  | 'leftLowerArm'
+  | 'leftHand'
+  | 'rightUpperArm'
+  | 'rightLowerArm'
+  | 'rightHand'
+  | 'leftUpperLeg'
+  | 'leftLowerLeg'
+  | 'leftFoot'
+  | 'rightUpperLeg'
+  | 'rightLowerLeg'
+  | 'rightFoot';
+
+export interface BoneRestData {
+  bone: THREE.Object3D;
+  restLocalQuaternion: THREE.Quaternion;
+  restWorldQuaternion: THREE.Quaternion;
+  restWorldPosition: THREE.Vector3;
+  restLocalPosition: THREE.Vector3;
+  /** Unit direction vector in world space pointing from this bone to its primary child (in rest pose). */
+  restWorldDir: THREE.Vector3 | null;
+}
+
+export type BoneMapping = Partial<Record<HumanoidBoneKey, string>>;
+
+export interface RetargetSettings {
+  mirror: boolean;
+  rootMotion: boolean;
+  lowerBody: boolean;
+  followCamera: boolean;
+  smoothing: number;       // 0.0 (snappy) to 0.92 (very smooth)
+  confidenceThreshold: number; // 0.0 to 1.0
+  motionScale: number;     // multiplier for 3D space translation
+  hipOffsetY: number;      // vertical offset adjustment
+  showBones: boolean;
+  showLandmarks3D: boolean;
+  showFloor: boolean;
+  meshOpacity: number;
+  modelType: 'builtin' | 'custom';
+  builtInModel: BuiltInModelId;
+}
+
+export interface TrackingStats {
+  fps: number;
+  confidence: number;
+  visibleJoints: number;
+  totalJoints: number;
+  modelStatus: 'idle' | 'loading' | 'ready' | 'error';
+  trackingActive: boolean;
+  errorMessage?: string;
+}
+
+export const HUMANOID_BONE_LABELS: Record<HumanoidBoneKey, string> = {
+  hips: 'Hips (Root)',
+  spine: 'Spine',
+  chest: 'Chest / Upper Spine',
+  neck: 'Neck',
+  head: 'Head',
+  leftUpperArm: 'Left Upper Arm',
+  leftLowerArm: 'Left Forearm',
+  leftHand: 'Left Hand',
+  rightUpperArm: 'Right Upper Arm',
+  rightLowerArm: 'Right Forearm',
+  rightHand: 'Right Hand',
+  leftUpperLeg: 'Left Thigh',
+  leftLowerLeg: 'Left Shin',
+  leftFoot: 'Left Foot',
+  rightUpperLeg: 'Right Thigh',
+  rightLowerLeg: 'Right Shin',
+  rightFoot: 'Right Foot',
+};
+
+export const HUMANOID_BONE_KEYS = Object.keys(HUMANOID_BONE_LABELS) as HumanoidBoneKey[];
+
+/** MediaPipe Pose 33 landmark indices */
+export const MP = {
+  NOSE: 0,
+  LEFT_EYE_INNER: 1,
+  LEFT_EYE: 2,
+  LEFT_EYE_OUTER: 3,
+  RIGHT_EYE_INNER: 4,
+  RIGHT_EYE: 5,
+  RIGHT_EYE_OUTER: 6,
+  LEFT_EAR: 7,
+  RIGHT_EAR: 8,
+  MOUTH_LEFT: 9,
+  MOUTH_RIGHT: 10,
+  LEFT_SHOULDER: 11,
+  RIGHT_SHOULDER: 12,
+  LEFT_ELBOW: 13,
+  RIGHT_ELBOW: 14,
+  LEFT_WRIST: 15,
+  RIGHT_WRIST: 16,
+  LEFT_PINKY: 17,
+  RIGHT_PINKY: 18,
+  LEFT_INDEX: 19,
+  RIGHT_INDEX: 20,
+  LEFT_THUMB: 21,
+  RIGHT_THUMB: 22,
+  LEFT_HIP: 23,
+  RIGHT_HIP: 24,
+  LEFT_KNEE: 25,
+  RIGHT_KNEE: 26,
+  LEFT_ANKLE: 27,
+  RIGHT_ANKLE: 28,
+  LEFT_HEEL: 29,
+  RIGHT_HEEL: 30,
+  LEFT_FOOT_INDEX: 31,
+  RIGHT_FOOT_INDEX: 32,
+} as const;
+
+export const POSE_CONNECTIONS: Array<[number, number]> = [
+  // Face
+  [MP.LEFT_EAR, MP.LEFT_EYE_OUTER],
+  [MP.LEFT_EYE_OUTER, MP.LEFT_EYE],
+  [MP.LEFT_EYE, MP.LEFT_EYE_INNER],
+  [MP.LEFT_EYE_INNER, MP.NOSE],
+  [MP.NOSE, MP.RIGHT_EYE_INNER],
+  [MP.RIGHT_EYE_INNER, MP.RIGHT_EYE],
+  [MP.RIGHT_EYE, MP.RIGHT_EYE_OUTER],
+  [MP.RIGHT_EYE_OUTER, MP.RIGHT_EAR],
+  [MP.MOUTH_LEFT, MP.MOUTH_RIGHT],
+  // Torso
+  [MP.LEFT_SHOULDER, MP.RIGHT_SHOULDER],
+  [MP.LEFT_HIP, MP.RIGHT_HIP],
+  [MP.LEFT_SHOULDER, MP.LEFT_HIP],
+  [MP.RIGHT_SHOULDER, MP.RIGHT_HIP],
+  // Left Arm
+  [MP.LEFT_SHOULDER, MP.LEFT_ELBOW],
+  [MP.LEFT_ELBOW, MP.LEFT_WRIST],
+  [MP.LEFT_WRIST, MP.LEFT_INDEX],
+  [MP.LEFT_WRIST, MP.LEFT_PINKY],
+  [MP.LEFT_WRIST, MP.LEFT_THUMB],
+  // Right Arm
+  [MP.RIGHT_SHOULDER, MP.RIGHT_ELBOW],
+  [MP.RIGHT_ELBOW, MP.RIGHT_WRIST],
+  [MP.RIGHT_WRIST, MP.RIGHT_INDEX],
+  [MP.RIGHT_WRIST, MP.RIGHT_PINKY],
+  [MP.RIGHT_WRIST, MP.RIGHT_THUMB],
+  // Left Leg
+  [MP.LEFT_HIP, MP.LEFT_KNEE],
+  [MP.LEFT_KNEE, MP.LEFT_ANKLE],
+  [MP.LEFT_ANKLE, MP.LEFT_HEEL],
+  [MP.LEFT_ANKLE, MP.LEFT_FOOT_INDEX],
+  [MP.LEFT_HEEL, MP.LEFT_FOOT_INDEX],
+  // Right Leg
+  [MP.RIGHT_HIP, MP.RIGHT_KNEE],
+  [MP.RIGHT_KNEE, MP.RIGHT_ANKLE],
+  [MP.RIGHT_ANKLE, MP.RIGHT_HEEL],
+  [MP.RIGHT_ANKLE, MP.RIGHT_FOOT_INDEX],
+  [MP.RIGHT_HEEL, MP.RIGHT_FOOT_INDEX],
+];

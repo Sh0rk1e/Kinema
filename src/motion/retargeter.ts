@@ -1,0 +1,472 @@
+import * as THREE from 'three';
+import {
+  BoneRestData,
+  HumanoidBoneKey,
+  MP,
+  PoseFrame,
+  PoseLandmark,
+  RetargetSettings,
+} from './types';
+
+// Reusable temporaries to keep GC flat during 60fps animation
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _vC = new THREE.Vector3();
+const _vDir = new THREE.Vector3();
+const _vUp = new THREE.Vector3();
+const _vRight = new THREE.Vector3();
+const _vFwd = new THREE.Vector3();
+const _mBasis = new THREE.Matrix4();
+const _qDelta = new THREE.Quaternion();
+const _qTargetWorld = new THREE.Quaternion();
+const _qParentWorld = new THREE.Quaternion();
+const _qTargetLocal = new THREE.Quaternion();
+
+/**
+ * Converts a MediaPipe world landmark (Y-down, right-handed; subject left is +X)
+ * to Three.js world space (Y-up; avatar facing +Z has its left side at +X).
+ * When mirror is true, X is flipped so the avatar moves like your mirror reflection
+ * (raising your right hand makes the avatar raise the arm on the same side of the screen).
+ */
+export function landmarkToThree(
+  lm: PoseLandmark,
+  mirror: boolean,
+  out = new THREE.Vector3()
+): THREE.Vector3 {
+  const x = mirror ? -lm.x : lm.x;
+  const y = -lm.y;
+  const z = -lm.z;
+  return out.set(x, y, z);
+}
+
+function getVisibility(lm: PoseLandmark | undefined): number {
+  return lm?.visibility ?? 1.0;
+}
+
+/**
+ * Computes average visibility and count of confident landmarks.
+ */
+export function computePoseQuality(
+  landmarks: PoseLandmark[],
+  threshold: number
+): { avgConfidence: number; visibleCount: number } {
+  if (!landmarks || landmarks.length === 0) {
+    return { avgConfidence: 0, visibleCount: 0 };
+  }
+  let sum = 0;
+  let visible = 0;
+  for (let i = 0; i < landmarks.length; i++) {
+    const v = landmarks[i].visibility ?? 1;
+    sum += v;
+    if (v >= threshold) visible++;
+  }
+  return {
+    avgConfidence: sum / landmarks.length,
+    visibleCount: visible,
+  };
+}
+
+/**
+ * Builds an orthonormal quaternion basis from a right (+X) and up (+Y) vector.
+ * Forward (+Z) is cross(right, up).
+ */
+function basisQuaternion(
+  right: THREE.Vector3,
+  up: THREE.Vector3,
+  out = new THREE.Quaternion()
+): THREE.Quaternion {
+  _vRight.copy(right).normalize();
+  _vUp.copy(up).normalize();
+  _vFwd.crossVectors(_vRight, _vUp).normalize();
+  // Re-orthogonalize up so matrix is strictly orthonormal
+  _vUp.crossVectors(_vFwd, _vRight).normalize();
+  _mBasis.makeBasis(_vRight, _vUp, _vFwd);
+  return out.setFromRotationMatrix(_mBasis);
+}
+
+/**
+ * Resets all mapped bones back to their captured rest pose.
+ */
+export function resetRigToRestPose(
+  restData: Partial<Record<HumanoidBoneKey, BoneRestData>>
+): void {
+  for (const data of Object.values(restData)) {
+    if (!data) continue;
+    data.bone.quaternion.copy(data.restLocalQuaternion);
+    data.bone.position.copy(data.restLocalPosition);
+  }
+}
+
+export class MotionRetargeter {
+  private calibrated = false;
+  // 2D image-space baseline for global 3D space travel (webcam & video)
+  private baseHipX = 0.5;
+  private baseHipY = 0.55;
+  private baseTorsoLen = 0.24;
+
+  // Smoothed world-space root transform (applied to model container)
+  public readonly currentRootPosition = new THREE.Vector3(0, 0, 0);
+  public currentRootYaw = 0;
+
+  private getImageMetrics(frame: PoseFrame): {
+    hipX: number;
+    hipY: number;
+    torsoLen: number;
+    valid: boolean;
+  } {
+    const lms = frame.landmarks;
+    if (!lms || lms.length < 33) {
+      return { hipX: 0.5, hipY: 0.55, torsoLen: 0.24, valid: false };
+    }
+    const lHip = lms[MP.LEFT_HIP];
+    const rHip = lms[MP.RIGHT_HIP];
+    const lSh = lms[MP.LEFT_SHOULDER];
+    const rSh = lms[MP.RIGHT_SHOULDER];
+    const hipX = (lHip.x + rHip.x) * 0.5;
+    const hipY = (lHip.y + rHip.y) * 0.5;
+    const shX = (lSh.x + rSh.x) * 0.5;
+    const shY = (lSh.y + rSh.y) * 0.5;
+    const torsoLen = Math.hypot(shX - hipX, shY - hipY);
+    const valid =
+      torsoLen > 0.04 &&
+      (lHip.visibility ?? 1) > 0.2 &&
+      (rHip.visibility ?? 1) > 0.2;
+    return { hipX, hipY, torsoLen, valid };
+  }
+
+  /**
+   * Captures current subject position and apparent torso size as the 3D origin baseline.
+   */
+  public calibrate(frame: PoseFrame, _settings: RetargetSettings): void {
+    const m = this.getImageMetrics(frame);
+    if (m.valid) {
+      this.baseHipX = m.hipX;
+      this.baseHipY = m.hipY;
+      this.baseTorsoLen = m.torsoLen;
+      this.calibrated = true;
+    }
+  }
+
+  public clearCalibration(): void {
+    this.calibrated = false;
+    this.baseHipX = 0.5;
+    this.baseHipY = 0.55;
+    this.baseTorsoLen = 0.24;
+    this.currentRootPosition.set(0, 0, 0);
+    this.currentRootYaw = 0;
+  }
+
+  /**
+   * Applies a single MediaPipe PoseFrame onto any mapped 3D humanoid rig,
+   * driving both joint rotations AND full 3D world-space locomotion on `worldRoot`.
+   */
+  public applyPose(
+    root: THREE.Object3D,
+    restData: Partial<Record<HumanoidBoneKey, BoneRestData>>,
+    frame: PoseFrame,
+    settings: RetargetSettings,
+    worldRoot?: THREE.Object3D
+  ): void {
+    const w = frame.worldLandmarks;
+    if (!w || w.length < 33) return;
+
+    const mirror = settings.mirror;
+    const thresh = settings.confidenceThreshold;
+    // SLERP factor: higher smoothing => smaller lerp alpha
+    const alpha = THREE.MathUtils.clamp(1 - settings.smoothing, 0.06, 1.0);
+
+    // --- 0. GLOBAL 3D SPACE LOCOMOTION (X, Y, Z + optional Yaw) ---
+    let targetWorldX = 0;
+    let targetWorldY = settings.hipOffsetY;
+    let targetWorldZ = 0;
+    let targetYaw = 0;
+
+    if (settings.rootMotion) {
+      if (frame.rootPosition) {
+        const signX = mirror ? -1 : 1;
+        targetWorldX = frame.rootPosition.x * signX * settings.motionScale;
+        targetWorldY = frame.rootPosition.y * settings.motionScale + settings.hipOffsetY;
+        targetWorldZ = frame.rootPosition.z * settings.motionScale;
+        targetYaw = (frame.rootYaw ?? 0) * signX;
+      } else {
+        const m = this.getImageMetrics(frame);
+        if (m.valid) {
+          if (!this.calibrated) {
+            this.calibrate(frame, settings);
+          }
+          // Derive real 3D room travel from 2D image hip position + apparent torso scale (depth proxy)
+          const rawX = (m.hipX - this.baseHipX) * (mirror ? -1 : 1) * 4.0;
+          const rawY = -(m.hipY - this.baseHipY) * 2.4;
+          const rawZ = (m.torsoLen / Math.max(this.baseTorsoLen, 0.05) - 1.0) * 3.8;
+
+          targetWorldX = THREE.MathUtils.clamp(rawX * settings.motionScale, -3.5, 3.5);
+          targetWorldY = THREE.MathUtils.clamp(
+            rawY * settings.motionScale + settings.hipOffsetY,
+            -0.55,
+            1.25
+          );
+          targetWorldZ = THREE.MathUtils.clamp(rawZ * settings.motionScale, -3.5, 3.5);
+        }
+      }
+    }
+
+    const posAlpha = THREE.MathUtils.clamp(alpha * 0.85, 0.08, 0.6);
+    this.currentRootPosition.lerp(
+      _vA.set(targetWorldX, targetWorldY, targetWorldZ),
+      posAlpha
+    );
+
+    // Smooth shortest-angle yaw interpolation
+    let yawDiff = targetYaw - this.currentRootYaw;
+    while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+    while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+    this.currentRootYaw += yawDiff * posAlpha;
+
+    if (worldRoot) {
+      worldRoot.position.copy(this.currentRootPosition);
+      worldRoot.rotation.y = this.currentRootYaw;
+      worldRoot.updateMatrixWorld(true);
+    }
+
+    // Helper to grab 3D landmark in Three.js world space
+    const pt = (idx: number, target: THREE.Vector3) =>
+      landmarkToThree(w[idx], mirror, target);
+
+    // Note: when mirroring horizontally, left/right anatomy swaps to match screen reflection
+    const L_SHOULDER = mirror ? MP.RIGHT_SHOULDER : MP.LEFT_SHOULDER;
+    const R_SHOULDER = mirror ? MP.LEFT_SHOULDER : MP.RIGHT_SHOULDER;
+    const L_ELBOW = mirror ? MP.RIGHT_ELBOW : MP.LEFT_ELBOW;
+    const R_ELBOW = mirror ? MP.LEFT_ELBOW : MP.RIGHT_ELBOW;
+    const L_WRIST = mirror ? MP.RIGHT_WRIST : MP.LEFT_WRIST;
+    const R_WRIST = mirror ? MP.LEFT_WRIST : MP.RIGHT_WRIST;
+    const L_INDEX = mirror ? MP.RIGHT_INDEX : MP.LEFT_INDEX;
+    const R_INDEX = mirror ? MP.LEFT_INDEX : MP.RIGHT_INDEX;
+    const L_HIP = mirror ? MP.RIGHT_HIP : MP.LEFT_HIP;
+    const R_HIP = mirror ? MP.LEFT_HIP : MP.RIGHT_HIP;
+    const L_KNEE = mirror ? MP.RIGHT_KNEE : MP.LEFT_KNEE;
+    const R_KNEE = mirror ? MP.LEFT_KNEE : MP.RIGHT_KNEE;
+    const L_ANKLE = mirror ? MP.RIGHT_ANKLE : MP.LEFT_ANKLE;
+    const R_ANKLE = mirror ? MP.LEFT_ANKLE : MP.RIGHT_ANKLE;
+    const L_FOOT = mirror ? MP.RIGHT_FOOT_INDEX : MP.LEFT_FOOT_INDEX;
+    const R_FOOT = mirror ? MP.LEFT_FOOT_INDEX : MP.RIGHT_FOOT_INDEX;
+    const L_EAR = mirror ? MP.RIGHT_EAR : MP.LEFT_EAR;
+    const R_EAR = mirror ? MP.LEFT_EAR : MP.RIGHT_EAR;
+
+    const visOk = (...indices: number[]) =>
+      indices.every((i) => getVisibility(w[i]) >= thresh);
+
+    // Helper: orient a bone so its restWorldDir aligns with targetWorldDir
+    const alignBone = (
+      key: HumanoidBoneKey,
+      fromIdx: number,
+      toIdx: number,
+      slerpFactor = alpha
+    ) => {
+      const data = restData[key];
+      if (!data || !data.restWorldDir) return;
+      if (!visOk(fromIdx, toIdx)) return;
+
+      pt(fromIdx, _vA);
+      pt(toIdx, _vB);
+      _vDir.subVectors(_vB, _vA);
+      if (_vDir.lengthSq() < 1e-6) return;
+      _vDir.normalize();
+
+      // Rotate desired direction by worldRoot yaw so limbs follow heading cleanly
+      if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
+        _vDir.applyAxisAngle(_vUp.set(0, 1, 0), this.currentRootYaw);
+      }
+
+      // World delta rotation from bone's rest direction to tracked direction
+      _qDelta.setFromUnitVectors(data.restWorldDir, _vDir);
+      _qTargetWorld.multiplyQuaternions(_qDelta, data.restWorldQuaternion);
+
+      // Convert target world quaternion into bone's parent local space
+      const parent = data.bone.parent;
+      if (parent) {
+        parent.updateWorldMatrix(true, false);
+        parent.getWorldQuaternion(_qParentWorld);
+        _qTargetLocal.copy(_qParentWorld).invert().multiply(_qTargetWorld);
+      } else {
+        _qTargetLocal.copy(_qTargetWorld);
+      }
+
+      data.bone.quaternion.slerp(_qTargetLocal, slerpFactor);
+      data.bone.updateMatrixWorld(false);
+    };
+
+    // --- 1. HIPS (Pelvis orientation; world translation handled on worldRoot) ---
+    const hipsData = restData.hips;
+    if (hipsData && visOk(L_HIP, R_HIP, L_SHOULDER, R_SHOULDER)) {
+      const lHip = pt(L_HIP, _vA);
+      const rHip = pt(R_HIP, _vB);
+      const hipCenter = _vC.addVectors(lHip, rHip).multiplyScalar(0.5);
+
+      const hipRight = new THREE.Vector3().subVectors(lHip, rHip);
+      const lSh = pt(L_SHOULDER, new THREE.Vector3());
+      const rSh = pt(R_SHOULDER, new THREE.Vector3());
+      const shCenter = new THREE.Vector3().addVectors(lSh, rSh).multiplyScalar(0.5);
+      const spineUp = new THREE.Vector3().subVectors(shCenter, hipCenter);
+
+      if (hipRight.lengthSq() > 1e-5 && spineUp.lengthSq() > 1e-5) {
+        const currentBasis = basisQuaternion(hipRight, spineUp, new THREE.Quaternion());
+        if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
+          const yawQ = new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(0, 1, 0),
+            this.currentRootYaw
+          );
+          currentBasis.premultiply(yawQ);
+        }
+        _qTargetWorld.multiplyQuaternions(currentBasis, hipsData.restWorldQuaternion);
+
+        const parent = hipsData.bone.parent;
+        if (parent) {
+          parent.updateWorldMatrix(true, false);
+          parent.getWorldQuaternion(_qParentWorld);
+          _qTargetLocal.copy(_qParentWorld).invert().multiply(_qTargetWorld);
+        } else {
+          _qTargetLocal.copy(_qTargetWorld);
+        }
+
+        hipsData.bone.quaternion.slerp(_qTargetLocal, alpha);
+      }
+
+      // Keep local hips at rest position when worldRoot carries global translation
+      if (!worldRoot) {
+        const targetPos = new THREE.Vector3(
+          hipsData.restLocalPosition.x,
+          hipsData.restLocalPosition.y + settings.hipOffsetY,
+          hipsData.restLocalPosition.z
+        );
+        hipsData.bone.position.lerp(targetPos, alpha);
+      } else {
+        hipsData.bone.position.copy(hipsData.restLocalPosition);
+      }
+
+      hipsData.bone.updateMatrixWorld(true);
+    }
+
+    // --- 2. SPINE & CHEST ---
+    if (visOk(L_HIP, R_HIP, L_SHOULDER, R_SHOULDER)) {
+      const lHip = pt(L_HIP, new THREE.Vector3());
+      const rHip = pt(R_HIP, new THREE.Vector3());
+      const lSh = pt(L_SHOULDER, new THREE.Vector3());
+      const rSh = pt(R_SHOULDER, new THREE.Vector3());
+      const hipCenter = lHip.clone().add(rHip).multiplyScalar(0.5);
+      const shCenter = lSh.clone().add(rSh).multiplyScalar(0.5);
+
+      const spineUp = shCenter.clone().sub(hipCenter);
+      const shRight = lSh.clone().sub(rSh);
+
+      if (spineUp.lengthSq() > 1e-5 && shRight.lengthSq() > 1e-5) {
+        const spineBasis = basisQuaternion(shRight, spineUp, new THREE.Quaternion());
+        if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
+          spineBasis.premultiply(
+            new THREE.Quaternion().setFromAxisAngle(
+              new THREE.Vector3(0, 1, 0),
+              this.currentRootYaw
+            )
+          );
+        }
+        const applyTorsoBone = (key: HumanoidBoneKey, blend: number) => {
+          const data = restData[key];
+          if (!data) return;
+          _qTargetWorld.multiplyQuaternions(spineBasis, data.restWorldQuaternion);
+          const parent = data.bone.parent;
+          if (parent) {
+            parent.updateWorldMatrix(true, false);
+            parent.getWorldQuaternion(_qParentWorld);
+            _qTargetLocal.copy(_qParentWorld).invert().multiply(_qTargetWorld);
+          } else {
+            _qTargetLocal.copy(_qTargetWorld);
+          }
+          // Partial blend for spine so it shares rotation smoothly with chest
+          data.bone.quaternion.slerp(_qTargetLocal, alpha * blend);
+          data.bone.updateMatrixWorld(false);
+        };
+
+        applyTorsoBone('spine', 0.65);
+        applyTorsoBone('chest', 0.9);
+      }
+    }
+
+    // --- 3. NECK & HEAD ---
+    if (visOk(L_SHOULDER, R_SHOULDER, MP.NOSE)) {
+      const lSh = pt(L_SHOULDER, new THREE.Vector3());
+      const rSh = pt(R_SHOULDER, new THREE.Vector3());
+      const shCenter = lSh.add(rSh).multiplyScalar(0.5);
+      const nose = pt(MP.NOSE, new THREE.Vector3());
+      const headUp = nose.clone().sub(shCenter);
+
+      let headRight: THREE.Vector3;
+      if (visOk(L_EAR, R_EAR)) {
+        headRight = pt(L_EAR, new THREE.Vector3()).sub(pt(R_EAR, new THREE.Vector3()));
+      } else {
+        headRight = pt(L_SHOULDER, new THREE.Vector3()).sub(pt(R_SHOULDER, new THREE.Vector3()));
+      }
+
+      if (headUp.lengthSq() > 1e-5 && headRight.lengthSq() > 1e-5) {
+        const headBasis = basisQuaternion(headRight, headUp, new THREE.Quaternion());
+        if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
+          headBasis.premultiply(
+            new THREE.Quaternion().setFromAxisAngle(
+              new THREE.Vector3(0, 1, 0),
+              this.currentRootYaw
+            )
+          );
+        }
+        const headData = restData.head;
+        if (headData) {
+          _qTargetWorld.multiplyQuaternions(headBasis, headData.restWorldQuaternion);
+          const parent = headData.bone.parent;
+          if (parent) {
+            parent.updateWorldMatrix(true, false);
+            parent.getWorldQuaternion(_qParentWorld);
+            _qTargetLocal.copy(_qParentWorld).invert().multiply(_qTargetWorld);
+          } else {
+            _qTargetLocal.copy(_qTargetWorld);
+          }
+          headData.bone.quaternion.slerp(_qTargetLocal, alpha * 0.85);
+        }
+      }
+    }
+
+    // --- 4. ARMS (always applied top-down so parent matrices are fresh) ---
+    alignBone('leftUpperArm', L_SHOULDER, L_ELBOW);
+    alignBone('leftLowerArm', L_ELBOW, L_WRIST);
+    alignBone('leftHand', L_WRIST, L_INDEX, alpha * 0.7);
+
+    alignBone('rightUpperArm', R_SHOULDER, R_ELBOW);
+    alignBone('rightLowerArm', R_ELBOW, R_WRIST);
+    alignBone('rightHand', R_WRIST, R_INDEX, alpha * 0.7);
+
+    // --- 5. LEGS (optional toggle for upper-body webcam setups) ---
+    if (settings.lowerBody) {
+      alignBone('leftUpperLeg', L_HIP, L_KNEE);
+      alignBone('leftLowerLeg', L_KNEE, L_ANKLE);
+      alignBone('leftFoot', L_ANKLE, L_FOOT, alpha * 0.75);
+
+      alignBone('rightUpperLeg', R_HIP, R_KNEE);
+      alignBone('rightLowerLeg', R_KNEE, R_ANKLE);
+      alignBone('rightFoot', R_ANKLE, R_FOOT, alpha * 0.75);
+    } else {
+      // Smoothly return legs to rest pose when lower-body tracking is disabled
+      const legKeys: HumanoidBoneKey[] = [
+        'leftUpperLeg',
+        'leftLowerLeg',
+        'leftFoot',
+        'rightUpperLeg',
+        'rightLowerLeg',
+        'rightFoot',
+      ];
+      for (const k of legKeys) {
+        const data = restData[k];
+        if (data) {
+          data.bone.quaternion.slerp(data.restLocalQuaternion, 0.1);
+        }
+      }
+    }
+
+    root.updateMatrixWorld(true);
+  }
+}

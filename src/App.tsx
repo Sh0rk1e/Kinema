@@ -1,0 +1,1413 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  Camera,
+  ChevronRight,
+  Crosshair,
+  Film,
+  Layers,
+  Link2,
+  Maximize2,
+  Minimize2,
+  PanelRightClose,
+  PanelRightOpen,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Sliders,
+  Smartphone,
+  Sparkles,
+  SwitchCamera,
+  Upload,
+  Video,
+  AlertCircle,
+  Bone,
+} from 'lucide-react';
+import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
+import {
+  BoneMapping,
+  DemoMotionId,
+  HUMANOID_BONE_KEYS,
+  HUMANOID_BONE_LABELS,
+  HumanoidBoneKey,
+  InputSourceMode,
+  PoseFrame,
+  RetargetSettings,
+  TrackingStats,
+} from './motion/types';
+import { DEMO_MOTION_PRESETS, generateDemoPoseFrame } from './motion/demoMotions';
+import { BodyPoseTracker } from './motion/poseTracker';
+import { computePoseQuality } from './motion/retargeter';
+import { drawPoseOverlay2D } from './scene/skeletonOverlay';
+
+type InspectorTab = 'model' | 'retarget' | 'bones' | 'motion';
+
+const DEFAULT_SETTINGS: RetargetSettings = {
+  mirror: true,
+  rootMotion: true,
+  lowerBody: true,
+  followCamera: false,
+  smoothing: 0.58,
+  confidenceThreshold: 0.45,
+  motionScale: 1.0,
+  hipOffsetY: 0,
+  showBones: false,
+  showLandmarks3D: true,
+  showFloor: true,
+  meshOpacity: 1.0,
+  modelType: 'builtin',
+  builtInModel: 'cyber',
+};
+
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function ToggleRow({
+  title,
+  desc,
+  checked,
+  onChange,
+}: {
+  title: string;
+  desc?: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div
+      className="toggle-row"
+      role="switch"
+      aria-checked={checked}
+      tabIndex={0}
+      onClick={() => onChange(!checked)}
+      onKeyDown={(e) => {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          onChange(!checked);
+        }
+      }}
+    >
+      <div className="toggle-text">
+        <span className="toggle-title">{title}</span>
+        {desc && <span className="toggle-desc">{desc}</span>}
+      </div>
+      <div className={`switch ${checked ? 'on' : ''}`}>
+        <div className="switch-knob" />
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<RetargetSettings>(DEFAULT_SETTINGS);
+  const [sourceMode, setSourceMode] = useState<InputSourceMode>('demo');
+  const [demoMotion, setDemoMotion] = useState<DemoMotionId>('wave');
+  const [demoSpeed, setDemoSpeed] = useState(1.0);
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [activeTab, setActiveTab] = useState<InspectorTab>('model');
+  const [pipMinimized, setPipMinimized] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  const [modelName, setModelName] = useState('Cyber Mannequin');
+  const [boneNames, setBoneNames] = useState<string[]>([]);
+  const [boneMapping, setBoneMapping] = useState<BoneMapping>({});
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [videoName, setVideoName] = useState<string>('');
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [videoTime, setVideoTime] = useState(0);
+
+  // Android / iPhone camera & stream state
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [phoneStreamInput, setPhoneStreamInput] = useState<string>('');
+  const [activePhoneStream, setActivePhoneStream] = useState<string>('');
+  const [phoneStreamActive, setPhoneStreamActive] = useState(false);
+
+  const [stats, setStats] = useState<TrackingStats>({
+    fps: 0,
+    confidence: 0,
+    visibleJoints: 0,
+    totalJoints: 33,
+    modelStatus: 'idle',
+    trackingActive: false,
+  });
+
+  const viewportRef = useRef<Viewport3DHandle>(null);
+  const latestPoseRef = useRef<PoseFrame | null>(null);
+  const rootPosRef = useRef({ x: 0, y: 0, z: 0 });
+  const [rootPosHUD, setRootPosHUD] = useState({ x: 0, y: 0, z: 0 });
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const phoneImgRef = useRef<HTMLImageElement>(null);
+  const pipCanvasRef = useRef<HTMLCanvasElement>(null);
+  const trackerRef = useRef<BodyPoseTracker | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const glbInputRef = useRef<HTMLInputElement>(null);
+  const videoInputRef = useRef<HTMLInputElement>(null);
+
+  const sourceModeRef = useRef(sourceMode);
+  sourceModeRef.current = sourceMode;
+  const demoMotionRef = useRef(demoMotion);
+  demoMotionRef.current = demoMotion;
+  const demoSpeedRef = useRef(demoSpeed);
+  demoSpeedRef.current = demoSpeed;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const phoneStreamActiveRef = useRef(phoneStreamActive);
+  phoneStreamActiveRef.current = phoneStreamActive;
+
+  const updateSetting = <K extends keyof RetargetSettings>(
+    key: K,
+    value: RetargetSettings[K]
+  ) => {
+    setSettings((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const refreshVideoDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      setVideoDevices(cams);
+    } catch {
+      // Ignore permission/enumeration errors gracefully
+    }
+  }, []);
+
+  const stopWebcamStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current && videoRef.current.srcObject) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  const ensureTrackerReady = useCallback(async () => {
+    if (!trackerRef.current) {
+      trackerRef.current = new BodyPoseTracker();
+    }
+    setStats((prev) => ({ ...prev, modelStatus: 'loading' }));
+    try {
+      await trackerRef.current.init();
+      setStats((prev) => ({ ...prev, modelStatus: 'ready', errorMessage: undefined }));
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? `Pose model failed to load: ${err.message}`
+          : 'Could not initialize MediaPipe PoseLandmarker.';
+      setStats((prev) => ({ ...prev, modelStatus: 'error', errorMessage: msg }));
+      setErrorBanner(msg);
+      return false;
+    }
+  }, []);
+
+  const startWebcam = useCallback(
+    async (opts?: { deviceId?: string; facing?: 'user' | 'environment' }) => {
+      setErrorBanner(null);
+      setPhoneStreamActive(false);
+      stopWebcamStream();
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setErrorBanner(
+          'Camera API requires HTTPS or localhost. On Android/iPhone, use the HTTPS URL or stream via Phone mode.'
+        );
+        return;
+      }
+      const targetDeviceId = opts?.deviceId ?? selectedDeviceId;
+      const targetFacing = opts?.facing ?? facingMode;
+      const videoConstraint: MediaTrackConstraints = targetDeviceId
+        ? {
+            deviceId: { exact: targetDeviceId },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          }
+        : {
+            facingMode: { ideal: targetFacing },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          };
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraint,
+          audio: false,
+        });
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.src = '';
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
+        trackerRef.current?.resetVideoTime();
+        await refreshVideoDevices();
+        await ensureTrackerReady();
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.name === 'NotAllowedError'
+            ? 'Camera permission denied. Allow camera access in your browser, or use Demo / Video mode.'
+            : 'Could not access the selected camera. Check connection or try another device.';
+        setErrorBanner(msg);
+        setStats((prev) => ({ ...prev, trackingActive: false }));
+      }
+    },
+    [ensureTrackerReady, facingMode, refreshVideoDevices, selectedDeviceId, stopWebcamStream]
+  );
+
+  const connectPhoneStream = useCallback(
+    async (rawUrl: string) => {
+      const url = rawUrl.trim();
+      if (!url) {
+        setErrorBanner('Enter your Android/iPhone stream URL (e.g. http://192.168.1.25:8080/video).');
+        return;
+      }
+      setErrorBanner(null);
+      stopWebcamStream();
+      setActivePhoneStream(url);
+      setPhoneStreamActive(true);
+      trackerRef.current?.resetVideoTime();
+      await ensureTrackerReady();
+    },
+    [ensureTrackerReady, stopWebcamStream]
+  );
+
+  // Switch input source modes cleanly
+  const handleSelectSource = async (mode: InputSourceMode) => {
+    setErrorBanner(null);
+    setSourceMode(mode);
+    setIsPlaying(true);
+
+    if (mode === 'demo') {
+      stopWebcamStream();
+      setPhoneStreamActive(false);
+      setStats((prev) => ({ ...prev, modelStatus: 'ready', trackingActive: true }));
+    } else if (mode === 'webcam') {
+      setPhoneStreamActive(false);
+      await startWebcam();
+    } else if (mode === 'phone') {
+      stopWebcamStream();
+      await refreshVideoDevices();
+      setActiveTab('motion');
+    } else if (mode === 'video') {
+      stopWebcamStream();
+      setPhoneStreamActive(false);
+      if (videoUrl && videoRef.current) {
+        videoRef.current.srcObject = null;
+        videoRef.current.src = videoUrl;
+        trackerRef.current?.resetVideoTime();
+        await ensureTrackerReady();
+        videoRef.current.play().catch(() => {});
+      } else {
+        setActiveTab('motion');
+      }
+    }
+  };
+
+  // Pose tracking / demo generation loop
+  useEffect(() => {
+    let rafId = 0;
+    let demoClock = 0;
+    let lastNow = performance.now();
+    let frameCounter = 0;
+    let fpsTimer = lastNow;
+
+    const tick = (now: number) => {
+      rafId = requestAnimationFrame(tick);
+      const dt = Math.min((now - lastNow) / 1000, 0.1);
+      lastNow = now;
+
+      const mode = sourceModeRef.current;
+      const s = settingsRef.current;
+      let frame: PoseFrame | null = null;
+
+      if (mode === 'demo') {
+        if (isPlayingRef.current) {
+          demoClock += dt * demoSpeedRef.current;
+        }
+        frame = generateDemoPoseFrame(demoMotionRef.current, demoClock);
+        latestPoseRef.current = frame;
+      } else if (mode === 'webcam' || mode === 'video') {
+        const video = videoRef.current;
+        const tracker = trackerRef.current;
+        if (video && tracker && video.readyState >= 2) {
+          try {
+            const detected = tracker.detect(video, now);
+            if (detected) {
+              frame = detected;
+              latestPoseRef.current = detected;
+            } else {
+              frame = latestPoseRef.current;
+            }
+          } catch {
+            // Skip occasional frame errors gracefully
+          }
+        }
+      } else if (mode === 'phone') {
+        const tracker = trackerRef.current;
+        const img = phoneImgRef.current;
+        const video = videoRef.current;
+        if (phoneStreamActiveRef.current && img && tracker && img.complete && img.naturalWidth > 0) {
+          try {
+            const detected = tracker.detect(img, now);
+            if (detected) {
+              frame = detected;
+              latestPoseRef.current = detected;
+            } else {
+              frame = latestPoseRef.current;
+            }
+          } catch {
+            // Usually CORS taint if the phone IP app doesn't send Access-Control-Allow-Origin
+          }
+        } else if (!phoneStreamActiveRef.current && video && tracker && video.readyState >= 2) {
+          // Virtual phone camera via getUserMedia (Continuity Camera / Camo / Iriun / EpocCam)
+          try {
+            const detected = tracker.detect(video, now);
+            if (detected) {
+              frame = detected;
+              latestPoseRef.current = detected;
+            } else {
+              frame = latestPoseRef.current;
+            }
+          } catch {
+            // Skip occasional frame errors gracefully
+          }
+        }
+      }
+
+      // Draw 2D skeleton overlay on the PiP canvas
+      const canvas = pipCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          drawPoseOverlay2D(
+            ctx,
+            frame,
+            canvas.width,
+            canvas.height,
+            mode === 'demo' ? s.mirror : s.mirror,
+            s.confidenceThreshold
+          );
+        }
+      }
+
+      // Update FPS & tracking metrics twice per second
+      frameCounter++;
+      if (now - fpsTimer >= 450) {
+        const fps = Math.round((frameCounter * 1000) / (now - fpsTimer));
+        frameCounter = 0;
+        fpsTimer = now;
+
+        const q = frame
+          ? computePoseQuality(frame.worldLandmarks, s.confidenceThreshold)
+          : { avgConfidence: 0, visibleCount: 0 };
+
+        setStats((prev) => ({
+          ...prev,
+          fps,
+          confidence: q.avgConfidence,
+          visibleJoints: q.visibleCount,
+          trackingActive: Boolean(frame),
+          modelStatus: mode === 'demo' ? 'ready' : prev.modelStatus,
+        }));
+        setRootPosHUD({ ...rootPosRef.current });
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      stopWebcamStream();
+      trackerRef.current?.dispose();
+      trackerRef.current = null;
+    };
+  }, [stopWebcamStream]);
+
+  // Handle GLB file loading (picker or drag-drop)
+  const handleGLBFile = async (file: File) => {
+    setErrorBanner(null);
+    if (!/\.(glb|gltf)$/i.test(file.name)) {
+      setErrorBanner('Please upload a .glb or .gltf rigged 3D model.');
+      return;
+    }
+    try {
+      await viewportRef.current?.loadCustomGLB(file);
+      updateSetting('modelType', 'custom');
+      setActiveTab('bones');
+    } catch {
+      // Error already surfaced via callback
+    }
+  };
+
+  // Handle Video file loading
+  const handleVideoFile = async (file: File) => {
+    setErrorBanner(null);
+    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    const url = URL.createObjectURL(file);
+    setVideoUrl(url);
+    setVideoName(file.name);
+    setSourceMode('video');
+    stopWebcamStream();
+
+    const video = videoRef.current;
+    if (video) {
+      video.srcObject = null;
+      video.src = url;
+      video.load();
+      trackerRef.current?.resetVideoTime();
+      await ensureTrackerReady();
+      video.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
+    }
+  };
+
+  const handleBoneRemap = (key: HumanoidBoneKey, boneName: string) => {
+    const next: BoneMapping = { ...boneMapping };
+    if (!boneName) {
+      delete next[key];
+    } else {
+      next[key] = boneName;
+    }
+    setBoneMapping(next);
+    viewportRef.current?.applyBoneMapping(next);
+  };
+
+  const mappedCount = HUMANOID_BONE_KEYS.filter((k) => Boolean(boneMapping[k])).length;
+
+  const statusDotClass =
+    stats.modelStatus === 'loading'
+      ? 'loading'
+      : stats.modelStatus === 'error'
+      ? 'error'
+      : stats.trackingActive
+      ? 'live'
+      : '';
+
+  const statusText =
+    stats.modelStatus === 'loading'
+      ? 'Loading AI...'
+      : stats.modelStatus === 'error'
+      ? 'Tracker Error'
+      : sourceMode === 'demo'
+      ? `DEMO · ${stats.fps} FPS`
+      : stats.trackingActive
+      ? `LIVE · ${stats.fps} FPS`
+      : 'Waiting...';
+
+  return (
+    <div
+      className="studio-shell"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDraggingFile(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(false);
+        const file = e.dataTransfer.files?.[0];
+        if (!file) return;
+        if (/\.(glb|gltf)$/i.test(file.name)) {
+          handleGLBFile(file);
+        } else if (/\.(mp4|webm|mov|m4v|ogg)$/i.test(file.name)) {
+          handleVideoFile(file);
+        } else {
+          setErrorBanner('Drop a .glb/.gltf 3D model or an .mp4/.webm video file.');
+        }
+      }}
+    >
+      {/* Hidden File Inputs */}
+      <input
+        ref={glbInputRef}
+        type="file"
+        accept=".glb,.gltf"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) handleGLBFile(f);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={videoInputRef}
+        type="file"
+        accept="video/*"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) handleVideoFile(f);
+          e.target.value = '';
+        }}
+      />
+
+      {/* TOP BAR */}
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-mark">
+            <Activity size={16} strokeWidth={2.2} />
+          </div>
+          <span className="brand-title">Kinema</span>
+          <span className="brand-sub">Body Tracking & 3D Retargeting</span>
+        </div>
+
+        <nav className="source-segmented" aria-label="Tracking input source">
+          <button
+            className={`source-pill ${sourceMode === 'demo' ? 'active' : ''}`}
+            onClick={() => handleSelectSource('demo')}
+          >
+            <Sparkles size={13} />
+            Demo
+          </button>
+          <button
+            className={`source-pill ${sourceMode === 'webcam' ? 'active' : ''}`}
+            onClick={() => handleSelectSource('webcam')}
+          >
+            <Camera size={13} />
+            Webcam
+          </button>
+          <button
+            className={`source-pill ${sourceMode === 'phone' ? 'active' : ''}`}
+            onClick={() => handleSelectSource('phone')}
+          >
+            <Smartphone size={13} />
+            Phone
+          </button>
+          <button
+            className={`source-pill ${sourceMode === 'video' ? 'active' : ''}`}
+            onClick={() => handleSelectSource('video')}
+          >
+            <Film size={13} />
+            Video
+          </button>
+        </nav>
+
+        <div className="topbar-actions">
+          <button className="btn" onClick={() => glbInputRef.current?.click()}>
+            <Upload size={13} />
+            Load GLB
+          </button>
+          <button
+            className="btn btn-accent"
+            onClick={() => viewportRef.current?.calibrate()}
+            title="Capture current hip position as neutral baseline"
+          >
+            <Crosshair size={13} />
+            Calibrate
+          </button>
+          <button
+            className="btn btn-icon"
+            onClick={() => viewportRef.current?.resetPose()}
+            title="Reset model pose"
+          >
+            <RotateCcw size={13} />
+          </button>
+          <div className="status-chip">
+            <span className={`status-dot ${statusDotClass}`} />
+            <span>{statusText}</span>
+          </div>
+          <button
+            className="btn btn-icon"
+            onClick={() => setInspectorOpen((o) => !o)}
+            title={inspectorOpen ? 'Hide Inspector' : 'Show Inspector'}
+          >
+            {inspectorOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+          </button>
+        </div>
+      </header>
+
+      {/* MAIN WORKSPACE */}
+      <div className="workspace">
+        <main className="viewport-stage">
+          <Viewport3D
+            ref={viewportRef}
+            settings={settings}
+            latestPoseRef={latestPoseRef}
+            rootPosRef={rootPosRef}
+            onModelLoaded={({ name, boneNames: names, mapping }) => {
+              setModelName(name);
+              setBoneNames(names);
+              setBoneMapping(mapping);
+            }}
+            onError={(msg) => setErrorBanner(msg)}
+          />
+
+          {/* Top-left floating viewport telemetry */}
+          <div className="viewport-hud">
+            <div className="hud-pill">
+              <span>Model</span>
+              <strong>{modelName}</strong>
+              <span className="hud-mono">
+                {mappedCount}/{HUMANOID_BONE_KEYS.length} bones
+              </span>
+            </div>
+            <div className="hud-pill">
+              <span>Tracking</span>
+              <span className="hud-mono">
+                {stats.visibleJoints}/33 joints
+              </span>
+              <span>·</span>
+              <span className="hud-mono">
+                {Math.round(stats.confidence * 100)}% conf
+              </span>
+            </div>
+            <div className="hud-pill">
+              <span>Position</span>
+              <span className="hud-mono">
+                X {rootPosHUD.x.toFixed(2)} · Y {rootPosHUD.y.toFixed(2)} · Z {rootPosHUD.z.toFixed(2)}m
+              </span>
+            </div>
+          </div>
+
+          {/* Error toast */}
+          {errorBanner && (
+            <div className="toast-banner" role="alert">
+              <AlertCircle size={15} />
+              <span style={{ flex: 1 }}>{errorBanner}</span>
+              <button
+                className="btn btn-icon"
+                style={{ width: 22, height: 22, border: 'none', background: 'transparent' }}
+                onClick={() => setErrorBanner(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+
+          {/* Drag & Drop Overlay */}
+          {isDraggingFile && (
+            <div className="drop-overlay">
+              <Upload size={34} />
+              <h3>Drop .GLB / .GLTF Model or Video File</h3>
+              <span>Auto-normalizes scale and maps humanoid skeleton bones</span>
+            </div>
+          )}
+
+          {/* Picture-in-Picture Tracking Feed */}
+          <aside className={`pip-card ${pipMinimized ? 'minimized' : ''}`}>
+            <div className="pip-header">
+              <div className="pip-header-left">
+                <span className={`status-dot ${statusDotClass}`} />
+                <span>
+                  {sourceMode === 'demo'
+                    ? '2D Pose Preview'
+                    : sourceMode === 'webcam'
+                    ? 'Webcam Feed'
+                    : sourceMode === 'phone'
+                    ? 'Android / iPhone'
+                    : 'Video Feed'}
+                </span>
+              </div>
+              <button
+                className="btn btn-icon"
+                style={{ width: 20, height: 20, padding: 0, border: 'none', background: 'transparent' }}
+                onClick={() => setPipMinimized((m) => !m)}
+                title={pipMinimized ? 'Expand Preview' : 'Minimize Preview'}
+              >
+                {pipMinimized ? <Maximize2 size={11} /> : <Minimize2 size={11} />}
+              </button>
+            </div>
+            <div className="pip-stage">
+              {sourceMode === 'demo' && <div className="pip-demo-grid" />}
+              <video
+                ref={videoRef}
+                className={`pip-video ${
+                  (sourceMode === 'webcam' || (sourceMode === 'phone' && !phoneStreamActive)) &&
+                  settings.mirror &&
+                  facingMode === 'user'
+                    ? 'mirrored'
+                    : ''
+                }`}
+                style={{
+                  display:
+                    sourceMode === 'demo' || (sourceMode === 'phone' && phoneStreamActive)
+                      ? 'none'
+                      : 'block',
+                }}
+                playsInline
+                muted
+                loop
+                onLoadedMetadata={(e) => {
+                  setVideoDuration(e.currentTarget.duration || 0);
+                }}
+                onTimeUpdate={(e) => {
+                  setVideoTime(e.currentTarget.currentTime || 0);
+                }}
+              />
+              {sourceMode === 'phone' && phoneStreamActive && activePhoneStream && (
+                <img
+                  ref={phoneImgRef}
+                  src={activePhoneStream}
+                  crossOrigin="anonymous"
+                  alt="Phone camera stream"
+                  className={`pip-video ${settings.mirror ? 'mirrored' : ''}`}
+                  onError={() => {
+                    setErrorBanner(
+                      'Could not load stream URL. Ensure your phone and PC share the same Wi-Fi and the app enables CORS (e.g. Android IP Webcam).'
+                    );
+                  }}
+                />
+              )}
+              {sourceMode === 'phone' && !phoneStreamActive && !streamRef.current && (
+                <div className="pip-empty">
+                  <Smartphone size={20} />
+                  <span>Connect an Android / iPhone camera or IP stream in the Input tab</span>
+                </div>
+              )}
+              {sourceMode === 'video' && !videoUrl && (
+                <div className="pip-empty">
+                  <Video size={20} />
+                  <span>Upload a video clip to track movement</span>
+                  <button
+                    className="btn btn-accent"
+                    style={{ marginTop: 4, padding: '4px 9px', fontSize: 11 }}
+                    onClick={() => videoInputRef.current?.click()}
+                  >
+                    Choose Video
+                  </button>
+                </div>
+              )}
+              <canvas
+                ref={pipCanvasRef}
+                className="pip-canvas"
+                width={320}
+                height={240}
+              />
+            </div>
+          </aside>
+
+          {/* Bottom-center quick playback dock */}
+          {sourceMode === 'demo' && (
+            <div className="playback-dock">
+              <button
+                className="btn btn-icon"
+                style={{ borderRadius: '999px' }}
+                onClick={() => setIsPlaying((p) => !p)}
+                title={isPlaying ? 'Pause' : 'Play'}
+              >
+                {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+              </button>
+              <select
+                className="dock-select"
+                value={demoMotion}
+                onChange={(e) => setDemoMotion(e.target.value as DemoMotionId)}
+                aria-label="Demo motion preset"
+              >
+                {DEMO_MOTION_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              <span className="dock-time">{demoSpeed.toFixed(1)}× speed</span>
+            </div>
+          )}
+
+          {sourceMode === 'video' && videoUrl && (
+            <div className="playback-dock">
+              <button
+                className="btn btn-icon"
+                style={{ borderRadius: '999px' }}
+                onClick={() => {
+                  const v = videoRef.current;
+                  if (!v) return;
+                  if (v.paused) {
+                    v.play();
+                    setIsPlaying(true);
+                  } else {
+                    v.pause();
+                    setIsPlaying(false);
+                  }
+                }}
+                title={isPlaying ? 'Pause' : 'Play'}
+              >
+                {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+              </button>
+              <input
+                type="range"
+                className="dock-scrubber"
+                min={0}
+                max={Math.max(videoDuration, 0.1)}
+                step={0.05}
+                value={videoTime}
+                onChange={(e) => {
+                  const t = Number(e.target.value);
+                  setVideoTime(t);
+                  if (videoRef.current) {
+                    videoRef.current.currentTime = t;
+                    trackerRef.current?.resetVideoTime();
+                  }
+                }}
+              />
+              <span className="dock-time">
+                {formatTime(videoTime)} / {formatTime(videoDuration)}
+              </span>
+            </div>
+          )}
+        </main>
+
+        {/* RIGHT INSPECTOR PANEL */}
+        <aside className={`inspector ${inspectorOpen ? '' : 'collapsed'}`}>
+          <div className="inspector-tabs" role="tablist">
+            <button
+              className={`inspector-tab ${activeTab === 'model' ? 'active' : ''}`}
+              onClick={() => setActiveTab('model')}
+            >
+              <Layers size={13} />
+              Model
+            </button>
+            <button
+              className={`inspector-tab ${activeTab === 'retarget' ? 'active' : ''}`}
+              onClick={() => setActiveTab('retarget')}
+            >
+              <Sliders size={13} />
+              Retarget
+            </button>
+            <button
+              className={`inspector-tab ${activeTab === 'bones' ? 'active' : ''}`}
+              onClick={() => setActiveTab('bones')}
+            >
+              <Bone size={13} />
+              Bones
+            </button>
+            <button
+              className={`inspector-tab ${activeTab === 'motion' ? 'active' : ''}`}
+              onClick={() => setActiveTab('motion')}
+            >
+              <Activity size={13} />
+              Input
+            </button>
+          </div>
+
+          <div className="inspector-body">
+            {activeTab === 'model' && (
+              <>
+                <div className="panel-section">
+                  <div className="section-label">Built-In 3D Rigs</div>
+                  <div className="card-grid">
+                    <button
+                      className={`model-card ${
+                        settings.modelType === 'builtin' && settings.builtInModel === 'cyber'
+                          ? 'active'
+                          : ''
+                      }`}
+                      onClick={() =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          modelType: 'builtin',
+                          builtInModel: 'cyber',
+                        }))
+                      }
+                    >
+                      <span className="model-card-title">Cyber Mannequin</span>
+                      <span className="model-card-sub">Metallic + cyan rim</span>
+                    </button>
+                    <button
+                      className={`model-card ${
+                        settings.modelType === 'builtin' && settings.builtInModel === 'human'
+                          ? 'active'
+                          : ''
+                      }`}
+                      onClick={() =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          modelType: 'builtin',
+                          builtInModel: 'human',
+                        }))
+                      }
+                    >
+                      <span className="model-card-title">Articulated Human</span>
+                      <span className="model-card-sub">Clean matte studio</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="panel-section">
+                  <div className="section-label">Custom 3D Model</div>
+                  <button
+                    className="upload-zone"
+                    onClick={() => glbInputRef.current?.click()}
+                  >
+                    <Upload size={18} />
+                    <strong>Upload .GLB / .GLTF Character</strong>
+                    <span>Supports Mixamo, VRM, Rigify & generic rigs</span>
+                  </button>
+                </div>
+
+                <div className="panel-section">
+                  <div className="section-label">Viewport Display</div>
+                  <ToggleRow
+                    title="3D Pose Landmarks"
+                    desc="Show raw 33-point skeleton beside model"
+                    checked={settings.showLandmarks3D}
+                    onChange={(v) => updateSetting('showLandmarks3D', v)}
+                  />
+                  <ToggleRow
+                    title="Show Rig Bones"
+                    desc="Overlay internal skeleton hierarchy"
+                    checked={settings.showBones}
+                    onChange={(v) => updateSetting('showBones', v)}
+                  />
+                  <ToggleRow
+                    title="Studio Floor & Grid"
+                    checked={settings.showFloor}
+                    onChange={(v) => updateSetting('showFloor', v)}
+                  />
+                  <div className="slider-row" style={{ marginTop: 4 }}>
+                    <div className="slider-header">
+                      <span>Mesh Opacity</span>
+                      <span className="slider-val">
+                        {Math.round(settings.meshOpacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={1}
+                      step={0.05}
+                      value={settings.meshOpacity}
+                      onChange={(e) =>
+                        updateSetting('meshOpacity', Number(e.target.value))
+                      }
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            {activeTab === 'retarget' && (
+              <>
+                <div className="panel-section">
+                  <div className="section-label">Tracking Behavior</div>
+                  <ToggleRow
+                    title="Mirror Mode"
+                    desc="Move like looking in a mirror"
+                    checked={settings.mirror}
+                    onChange={(v) => updateSetting('mirror', v)}
+                  />
+                  <ToggleRow
+                    title="3D Space Movement"
+                    desc="Move character freely in X / Y / Z space"
+                    checked={settings.rootMotion}
+                    onChange={(v) => updateSetting('rootMotion', v)}
+                  />
+                  <ToggleRow
+                    title="Follow Camera"
+                    desc="Orbit camera smoothly follows character"
+                    checked={settings.followCamera}
+                    onChange={(v) => updateSetting('followCamera', v)}
+                  />
+                  <ToggleRow
+                    title="Lower Body Tracking"
+                    desc="Disable for upper-body desk webcam shots"
+                    checked={settings.lowerBody}
+                    onChange={(v) => updateSetting('lowerBody', v)}
+                  />
+                </div>
+
+                <div className="panel-section">
+                  <div className="section-label">Filtering & Scale</div>
+                  <div className="slider-row">
+                    <div className="slider-header">
+                      <span>Smoothing (SLERP)</span>
+                      <span className="slider-val">
+                        {Math.round(settings.smoothing * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={0.9}
+                      step={0.02}
+                      value={settings.smoothing}
+                      onChange={(e) => updateSetting('smoothing', Number(e.target.value))}
+                    />
+                  </div>
+
+                  <div className="slider-row">
+                    <div className="slider-header">
+                      <span>Confidence Threshold</span>
+                      <span className="slider-val">
+                        {Math.round(settings.confidenceThreshold * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={0.9}
+                      step={0.05}
+                      value={settings.confidenceThreshold}
+                      onChange={(e) =>
+                        updateSetting('confidenceThreshold', Number(e.target.value))
+                      }
+                    />
+                  </div>
+
+                  <div className="slider-row">
+                    <div className="slider-header">
+                      <span>3D Travel Scale</span>
+                      <span className="slider-val">{settings.motionScale.toFixed(2)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2.5}
+                      step={0.05}
+                      value={settings.motionScale}
+                      onChange={(e) =>
+                        updateSetting('motionScale', Number(e.target.value))
+                      }
+                    />
+                  </div>
+
+                  <div className="slider-row">
+                    <div className="slider-header">
+                      <span>Hip Height Offset</span>
+                      <span className="slider-val">
+                        {settings.hipOffsetY >= 0 ? '+' : ''}
+                        {settings.hipOffsetY.toFixed(2)}m
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-0.6}
+                      max={0.6}
+                      step={0.02}
+                      value={settings.hipOffsetY}
+                      onChange={(e) => updateSetting('hipOffsetY', Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+
+                <div className="panel-section">
+                  <button
+                    className="btn btn-accent"
+                    onClick={() => viewportRef.current?.calibrate()}
+                  >
+                    <Crosshair size={13} />
+                    Calibrate Neutral Hip Baseline
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={() => viewportRef.current?.resetCamera()}
+                  >
+                    <RotateCcw size={13} />
+                    Reset Camera View
+                  </button>
+                </div>
+              </>
+            )}
+
+            {activeTab === 'bones' && (
+              <div className="panel-section">
+                <div className="section-label">
+                  <span>Skeleton Mapping</span>
+                  <span className="hud-mono">
+                    {mappedCount}/{HUMANOID_BONE_KEYS.length}
+                  </span>
+                </div>
+                <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                  Bones are auto-detected for Mixamo, VRM, Rigify, and built-in rigs.
+                  Remap any joint manually below.
+                </p>
+                <div style={{ marginTop: 4 }}>
+                  {HUMANOID_BONE_KEYS.map((key) => {
+                    const current = boneMapping[key] || '';
+                    return (
+                      <div className="bone-row" key={key}>
+                        <div className="bone-label">
+                          <span className={`bone-dot ${current ? 'mapped' : 'missing'}`} />
+                          <span>{HUMANOID_BONE_LABELS[key]}</span>
+                        </div>
+                        <select
+                          className="bone-select"
+                          value={current}
+                          onChange={(e) => handleBoneRemap(key, e.target.value)}
+                        >
+                          <option value="">— Unmapped —</option>
+                          {boneNames.map((bn) => (
+                            <option key={bn} value={bn}>
+                              {bn}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'motion' && (
+              <>
+                {sourceMode === 'demo' && (
+                  <div className="panel-section">
+                    <div className="section-label">Demo Motion Presets</div>
+                    <div className="preset-list">
+                      {DEMO_MOTION_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          className={`preset-btn ${demoMotion === preset.id ? 'active' : ''}`}
+                          onClick={() => {
+                            setDemoMotion(preset.id);
+                            setIsPlaying(true);
+                          }}
+                        >
+                          <span className="preset-name">{preset.label}</span>
+                          <span className="preset-desc">{preset.description}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="slider-row" style={{ marginTop: 6 }}>
+                      <div className="slider-header">
+                        <span>Playback Speed</span>
+                        <span className="slider-val">{demoSpeed.toFixed(1)}×</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={2.0}
+                        step={0.1}
+                        value={demoSpeed}
+                        onChange={(e) => setDemoSpeed(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {sourceMode === 'webcam' && (
+                  <div className="panel-section">
+                    <div className="section-label">
+                      <span>Camera Device</span>
+                      <button
+                        className="btn btn-icon"
+                        style={{ width: 22, height: 22, padding: 0 }}
+                        onClick={() => refreshVideoDevices()}
+                        title="Refresh cameras"
+                      >
+                        <RefreshCw size={11} />
+                      </button>
+                    </div>
+                    {videoDevices.length > 0 && (
+                      <select
+                        className="bone-select"
+                        style={{ fontSize: 11.5, padding: '6px 8px' }}
+                        value={selectedDeviceId}
+                        onChange={(e) => {
+                          const id = e.target.value;
+                          setSelectedDeviceId(id);
+                          startWebcam({ deviceId: id });
+                        }}
+                      >
+                        <option value="">Default System Camera</option>
+                        {videoDevices.map((d, idx) => (
+                          <option key={d.deviceId || idx} value={d.deviceId}>
+                            {d.label || `Camera ${idx + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        className="btn"
+                        style={{ flex: 1 }}
+                        onClick={() => {
+                          const next = facingMode === 'user' ? 'environment' : 'user';
+                          setFacingMode(next);
+                          setSelectedDeviceId('');
+                          startWebcam({ deviceId: '', facing: next });
+                        }}
+                      >
+                        <SwitchCamera size={13} />
+                        {facingMode === 'user' ? 'Flip to Rear' : 'Flip to Front'}
+                      </button>
+                      <button
+                        className="btn btn-accent"
+                        style={{ flex: 1 }}
+                        onClick={() => startWebcam()}
+                      >
+                        <Camera size={13} />
+                        Restart
+                      </button>
+                    </div>
+                    <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                      Stand 1.8–3m back with front lighting. For seated shots, disable{' '}
+                      <strong>Lower Body Tracking</strong> in the Retarget tab.
+                    </p>
+                  </div>
+                )}
+
+                {sourceMode === 'phone' && (
+                  <>
+                    <div className="panel-section">
+                      <div className="section-label">
+                        <span>1. Phone Virtual Camera (Best)</span>
+                        <button
+                          className="btn btn-icon"
+                          style={{ width: 22, height: 22, padding: 0 }}
+                          onClick={() => refreshVideoDevices()}
+                          title="Scan for connected phone cameras"
+                        >
+                          <RefreshCw size={11} />
+                        </button>
+                      </div>
+                      <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                        Connect your iPhone or Android via <strong>Continuity Camera</strong>,{' '}
+                        <strong>Camo</strong>, <strong>EpocCam</strong>, <strong>Iriun</strong>, or{' '}
+                        <strong>DroidCam</strong>, then pick it below:
+                      </p>
+                      <select
+                        className="bone-select"
+                        style={{ fontSize: 11.5, padding: '6px 8px' }}
+                        value={selectedDeviceId}
+                        onChange={(e) => {
+                          const id = e.target.value;
+                          setSelectedDeviceId(id);
+                          if (id) {
+                            startWebcam({ deviceId: id });
+                          }
+                        }}
+                      >
+                        <option value="">— Select Phone / Virtual Camera —</option>
+                        {videoDevices.map((d, idx) => (
+                          <option key={d.deviceId || idx} value={d.deviceId}>
+                            {d.label || `Camera ${idx + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        className="btn btn-accent"
+                        onClick={() => startWebcam({ deviceId: selectedDeviceId })}
+                      >
+                        <Smartphone size={13} />
+                        Use Selected Phone Camera
+                      </button>
+                    </div>
+
+                    <div className="panel-section">
+                      <div className="section-label">2. Direct Wi-Fi Stream URL</div>
+                      <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                        Paste an MJPEG stream URL from apps like <strong>IP Webcam</strong>{' '}
+                        (Android) or <strong>DroidCam</strong> over the same Wi-Fi:
+                      </p>
+                      <input
+                        type="url"
+                        className="text-input"
+                        placeholder="http://192.168.1.42:8080/video"
+                        value={phoneStreamInput}
+                        onChange={(e) => setPhoneStreamInput(e.target.value)}
+                      />
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          className="btn btn-accent"
+                          style={{ flex: 1 }}
+                          onClick={() => connectPhoneStream(phoneStreamInput)}
+                        >
+                          <Link2 size={13} />
+                          Connect Stream
+                        </button>
+                        {phoneStreamActive && (
+                          <button
+                            className="btn"
+                            onClick={() => {
+                              setPhoneStreamActive(false);
+                              setActivePhoneStream('');
+                            }}
+                          >
+                            Stop
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="panel-section">
+                      <div className="section-label">3. Open Directly on Phone</div>
+                      <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                        Open this app on iPhone Safari or Android Chrome, switch to{' '}
+                        <strong>Webcam</strong>, and tap <strong>Flip to Rear</strong> to track
+                        someone else. (Mobile browsers require HTTPS for camera access.)
+                      </p>
+                    </div>
+                  </>
+                )}
+
+                {sourceMode === 'video' && (
+                  <div className="panel-section">
+                    <div className="section-label">Video File Tracking</div>
+                    <button
+                      className="upload-zone"
+                      onClick={() => videoInputRef.current?.click()}
+                    >
+                      <Film size={18} />
+                      <strong>{videoName || 'Select Video File'}</strong>
+                      <span>MP4, WebM, MOV — tracked locally in browser</span>
+                    </button>
+                    {videoUrl && (
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          className="btn"
+                          style={{ flex: 1 }}
+                          onClick={() => {
+                            const v = videoRef.current;
+                            if (!v) return;
+                            if (v.paused) {
+                              v.play();
+                              setIsPlaying(true);
+                            } else {
+                              v.pause();
+                              setIsPlaying(false);
+                            }
+                          }}
+                        >
+                          {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                          {isPlaying ? 'Pause' : 'Play'}
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() => {
+                            if (videoRef.current) {
+                              videoRef.current.currentTime = 0;
+                              trackerRef.current?.resetVideoTime();
+                            }
+                          }}
+                        >
+                          <RotateCcw size={13} />
+                          Restart
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="panel-section">
+                  <div className="section-label">Quick Tips</div>
+                  <div className="hud-pill" style={{ width: '100%', lineHeight: 1.45 }}>
+                    <ChevronRight size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <span>
+                      All AI tracking runs 100% locally in your browser using MediaPipe
+                      Tasks Vision — no video leaves your device.
+                    </span>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="inspector-footer">
+            <span>Drag to orbit · Scroll to zoom · Drop .GLB anywhere</span>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
