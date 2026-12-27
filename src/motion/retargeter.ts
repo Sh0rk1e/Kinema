@@ -99,59 +99,114 @@ export function resetRigToRestPose(
 
 export class MotionRetargeter {
   private calibrated = false;
-  // 2D image-space baseline for global 3D space travel (webcam & video)
-  private baseHipX = 0.5;
-  private baseHipY = 0.55;
-  private baseTorsoLen = 0.24;
+  // 2D image-space baseline for global 3D space travel (webcam, phone & video)
+  private baseCenterX = 0.5;
+  private baseCenterY = 0.5;
+  private baseBodyScale = 0.24;
+  private usingShouldersFallback = false;
+  private calibrationModeCandidate: boolean | null = null;
+  private calibrationModeFrames = 0;
+  private filteredBodyScale = 0.24;
 
   // Smoothed world-space root transform (applied to model container)
   public readonly currentRootPosition = new THREE.Vector3(0, 0, 0);
   public currentRootYaw = 0;
 
   private getImageMetrics(frame: PoseFrame): {
-    hipX: number;
-    hipY: number;
-    torsoLen: number;
+    centerX: number;
+    centerY: number;
+    bodyScale: number;
+    isShoulderOnly: boolean;
     valid: boolean;
   } {
     const lms = frame.landmarks;
     if (!lms || lms.length < 33) {
-      return { hipX: 0.5, hipY: 0.55, torsoLen: 0.24, valid: false };
+      return {
+        centerX: 0.5,
+        centerY: 0.5,
+        bodyScale: 0.24,
+        isShoulderOnly: false,
+        valid: false,
+      };
     }
+
     const lHip = lms[MP.LEFT_HIP];
     const rHip = lms[MP.RIGHT_HIP];
     const lSh = lms[MP.LEFT_SHOULDER];
     const rSh = lms[MP.RIGHT_SHOULDER];
-    const hipX = (lHip.x + rHip.x) * 0.5;
-    const hipY = (lHip.y + rHip.y) * 0.5;
-    const shX = (lSh.x + rSh.x) * 0.5;
-    const shY = (lSh.y + rSh.y) * 0.5;
-    const torsoLen = Math.hypot(shX - hipX, shY - hipY);
-    const valid =
-      torsoLen > 0.04 &&
-      (lHip.visibility ?? 1) > 0.2 &&
-      (rHip.visibility ?? 1) > 0.2;
-    return { hipX, hipY, torsoLen, valid };
+
+    const hipsVisible =
+      (lHip.visibility ?? 1) > 0.25 && (rHip.visibility ?? 1) > 0.25;
+    const shouldersVisible =
+      (lSh.visibility ?? 1) > 0.25 && (rSh.visibility ?? 1) > 0.25;
+
+    if (hipsVisible && shouldersVisible) {
+      const hipX = (lHip.x + rHip.x) * 0.5;
+      const hipY = (lHip.y + rHip.y) * 0.5;
+      const shX = (lSh.x + rSh.x) * 0.5;
+      const shY = (lSh.y + rSh.y) * 0.5;
+      const torsoLen = Math.hypot(shX - hipX, shY - hipY);
+      const shoulderW = Math.hypot(lSh.x - rSh.x, lSh.y - rSh.y);
+      // Blend torso length and shoulder width for more stable depth estimation
+      const bodyScale = Math.max(torsoLen, shoulderW * 0.9);
+      return {
+        centerX: hipX,
+        centerY: hipY,
+        bodyScale,
+        isShoulderOnly: false,
+        valid: bodyScale > 0.04,
+      };
+    }
+
+    // Upper-body / seated / close-up fallback using shoulders so 3D movement never freezes
+    if (shouldersVisible) {
+      const shX = (lSh.x + rSh.x) * 0.5;
+      const shY = (lSh.y + rSh.y) * 0.5;
+      const shoulderW = Math.hypot(lSh.x - rSh.x, lSh.y - rSh.y);
+      return {
+        centerX: shX,
+        centerY: shY,
+        bodyScale: shoulderW,
+        isShoulderOnly: true,
+        valid: shoulderW > 0.04,
+      };
+    }
+
+    return {
+      centerX: 0.5,
+      centerY: 0.5,
+      bodyScale: 0.24,
+      isShoulderOnly: false,
+      valid: false,
+    };
   }
 
   /**
-   * Captures current subject position and apparent torso size as the 3D origin baseline.
+   * Captures current subject position and apparent body size as the 3D origin baseline.
    */
   public calibrate(frame: PoseFrame, _settings: RetargetSettings): void {
     const m = this.getImageMetrics(frame);
     if (m.valid) {
-      this.baseHipX = m.hipX;
-      this.baseHipY = m.hipY;
-      this.baseTorsoLen = m.torsoLen;
+      this.baseCenterX = m.centerX;
+      this.baseCenterY = m.centerY;
+      this.baseBodyScale = m.bodyScale;
+      this.usingShouldersFallback = m.isShoulderOnly;
+      this.filteredBodyScale = m.bodyScale;
+      this.calibrationModeCandidate = null;
+      this.calibrationModeFrames = 0;
       this.calibrated = true;
     }
   }
 
   public clearCalibration(): void {
     this.calibrated = false;
-    this.baseHipX = 0.5;
-    this.baseHipY = 0.55;
-    this.baseTorsoLen = 0.24;
+    this.baseCenterX = 0.5;
+    this.baseCenterY = 0.5;
+    this.baseBodyScale = 0.24;
+    this.usingShouldersFallback = false;
+    this.calibrationModeCandidate = null;
+    this.calibrationModeFrames = 0;
+    this.filteredBodyScale = 0.24;
     this.currentRootPosition.set(0, 0, 0);
     this.currentRootYaw = 0;
   }
@@ -191,21 +246,36 @@ export class MotionRetargeter {
       } else {
         const m = this.getImageMetrics(frame);
         if (m.valid) {
+          // Auto-recalibrate smoothly if switching between full-body and upper-body framing
           if (!this.calibrated) {
             this.calibrate(frame, settings);
+          } else if (m.isShoulderOnly !== this.usingShouldersFallback) {
+            // Require several consecutive frames before changing anchor mode.
+            if (this.calibrationModeCandidate !== m.isShoulderOnly) {
+              this.calibrationModeCandidate = m.isShoulderOnly;
+              this.calibrationModeFrames = 0;
+            }
+            this.calibrationModeFrames++;
+            if (this.calibrationModeFrames >= 8) this.calibrate(frame, settings);
+          } else {
+            this.calibrationModeCandidate = null;
+            this.calibrationModeFrames = 0;
           }
-          // Derive real 3D room travel from 2D image hip position + apparent torso scale (depth proxy)
-          const rawX = (m.hipX - this.baseHipX) * (mirror ? -1 : 1) * 4.0;
-          const rawY = -(m.hipY - this.baseHipY) * 2.4;
-          const rawZ = (m.torsoLen / Math.max(this.baseTorsoLen, 0.05) - 1.0) * 3.8;
+          // Derive real 3D room travel from 2D image anchor position + log depth ratio
+          const rawX = (m.centerX - this.baseCenterX) * (mirror ? -1 : 1) * 5.2;
+          const rawY = -(m.centerY - this.baseCenterY) * 2.8;
+          this.filteredBodyScale = THREE.MathUtils.lerp(this.filteredBodyScale, m.bodyScale, 0.12);
+          const scaleRatio = this.filteredBodyScale / Math.max(this.baseBodyScale, 0.05);
+          // Log scale makes walking toward and away from camera feel symmetrical
+          const rawZ = Math.log(Math.max(scaleRatio, 0.25)) * 4.2;
 
-          targetWorldX = THREE.MathUtils.clamp(rawX * settings.motionScale, -3.5, 3.5);
+          targetWorldX = THREE.MathUtils.clamp(rawX * settings.motionScale, -5.0, 5.0);
           targetWorldY = THREE.MathUtils.clamp(
             rawY * settings.motionScale + settings.hipOffsetY,
-            -0.55,
-            1.25
+            -0.75,
+            1.5
           );
-          targetWorldZ = THREE.MathUtils.clamp(rawZ * settings.motionScale, -3.5, 3.5);
+          targetWorldZ = THREE.MathUtils.clamp(rawZ * settings.motionScale, -5.0, 5.0);
         }
       }
     }

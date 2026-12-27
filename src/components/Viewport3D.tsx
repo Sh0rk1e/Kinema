@@ -63,6 +63,28 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
     const retargeterRef = useRef(new MotionRetargeter());
     const customModelLoadedRef = useRef(false);
 
+    const disposeObjectResources = (obj: THREE.Object3D) => {
+      const geometries = new Set<THREE.BufferGeometry>();
+      const materials = new Set<THREE.Material>();
+      const textures = new Set<THREE.Texture>();
+      obj.traverse((child) => {
+        const mesh = child as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        if (mesh.geometry) geometries.add(mesh.geometry);
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        mats.forEach((material) => {
+          if (!material) return;
+          materials.add(material);
+          Object.values(material).forEach((value) => {
+            if (value instanceof THREE.Texture) textures.add(value);
+          });
+        });
+      });
+      textures.forEach((texture) => texture.dispose());
+      materials.forEach((material) => material.dispose());
+      geometries.forEach((geometry) => geometry.dispose());
+    };
+
     const setupModelObject = (
       obj: THREE.Object3D,
       displayName: string,
@@ -75,6 +97,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       // Clear previous model
       if (currentModelRef.current) {
+        disposeObjectResources(currentModelRef.current);
         container.remove(currentModelRef.current);
       }
       if (skeletonHelperRef.current) {
@@ -112,8 +135,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
           mats.forEach((m) => {
             if (m) {
-              m.transparent = true;
+              m.transparent = settingsRef.current.meshOpacity < 0.99;
               m.opacity = settingsRef.current.meshOpacity;
+              m.needsUpdate = true;
             }
           });
         }
@@ -412,6 +436,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       return () => {
         cancelAnimationFrame(rafId);
         resizeObserver.disconnect();
+        if (currentModelRef.current) {
+          disposeObjectResources(currentModelRef.current);
+          currentModelRef.current = null;
+        }
         controls.dispose();
         skel3D.dispose();
         renderer.dispose();
@@ -463,8 +491,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
               : [mesh.material];
             mats.forEach((m) => {
               if (m) {
-                m.transparent = settings.meshOpacity < 0.99 || m.transparent;
+                m.transparent = settings.meshOpacity < 0.99;
                 m.opacity = settings.meshOpacity;
+                m.needsUpdate = true;
               }
             });
           }

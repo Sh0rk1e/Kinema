@@ -150,6 +150,7 @@ export default function App() {
   const pipCanvasRef = useRef<HTMLCanvasElement>(null);
   const trackerRef = useRef<BodyPoseTracker | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const cameraRequestRef = useRef(0);
   const glbInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
 
@@ -216,6 +217,7 @@ export default function App() {
 
   const startWebcam = useCallback(
     async (opts?: { deviceId?: string; facing?: 'user' | 'environment' }) => {
+      const requestId = ++cameraRequestRef.current;
       setErrorBanner(null);
       setPhoneStreamActive(false);
       stopWebcamStream();
@@ -244,6 +246,10 @@ export default function App() {
           video: videoConstraint,
           audio: false,
         });
+        if (requestId !== cameraRequestRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.src = '';
@@ -287,6 +293,8 @@ export default function App() {
     setErrorBanner(null);
     setSourceMode(mode);
     setIsPlaying(true);
+    latestPoseRef.current = null;
+    rootPosRef.current = { x: 0, y: 0, z: 0 };
 
     if (mode === 'demo') {
       stopWebcamStream();
@@ -418,6 +426,10 @@ export default function App() {
           confidence: q.avgConfidence,
           visibleJoints: q.visibleCount,
           trackingActive: Boolean(frame),
+          faceVisible: Boolean(frame?.faceLandmarks?.length),
+          handsDetected: frame?.hands?.length ?? 0,
+          fingersTracked: (frame?.hands ?? []).filter((hand) => hand.landmarks.length >= 21).length * 5,
+          predicted: Boolean(frame?.predicted),
           modelStatus: mode === 'demo' ? 'ready' : prev.modelStatus,
         }));
         setRootPosHUD({ ...rootPosRef.current });
@@ -436,8 +448,8 @@ export default function App() {
   // Handle GLB file loading (picker or drag-drop)
   const handleGLBFile = async (file: File) => {
     setErrorBanner(null);
-    if (!/\.(glb|gltf)$/i.test(file.name)) {
-      setErrorBanner('Please upload a .glb or .gltf rigged 3D model.');
+    if (!/\.glb$/i.test(file.name)) {
+      setErrorBanner('Please upload a self-contained .glb rigged 3D model. Standalone .gltf files need their external assets bundled first.');
       return;
     }
     try {
@@ -457,6 +469,8 @@ export default function App() {
     setVideoUrl(url);
     setVideoName(file.name);
     setSourceMode('video');
+    latestPoseRef.current = null;
+    rootPosRef.current = { x: 0, y: 0, z: 0 };
     stopWebcamStream();
 
     const video = videoRef.current;
@@ -469,6 +483,12 @@ export default function App() {
       video.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+    };
+  }, [videoUrl]);
 
   const handleBoneRemap = (key: HumanoidBoneKey, boneName: string) => {
     const next: BoneMapping = { ...boneMapping };
@@ -518,12 +538,12 @@ export default function App() {
         setIsDraggingFile(false);
         const file = e.dataTransfer.files?.[0];
         if (!file) return;
-        if (/\.(glb|gltf)$/i.test(file.name)) {
+        if (/\.glb$/i.test(file.name)) {
           handleGLBFile(file);
         } else if (/\.(mp4|webm|mov|m4v|ogg)$/i.test(file.name)) {
           handleVideoFile(file);
         } else {
-          setErrorBanner('Drop a .glb/.gltf 3D model or an .mp4/.webm video file.');
+        setErrorBanner('Drop a .glb 3D model or an .mp4/.webm video file.');
         }
       }}
     >
@@ -531,7 +551,7 @@ export default function App() {
       <input
         ref={glbInputRef}
         type="file"
-        accept=".glb,.gltf"
+        accept=".glb"
         hidden
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -662,6 +682,13 @@ export default function App() {
               </span>
             </div>
             <div className="hud-pill">
+              <span>Face / Hands</span>
+              <span className="hud-mono">
+                {stats.faceVisible ? 'eyes' : '—'} · {stats.handsDetected ?? 0} hands · {stats.fingersTracked ?? 0} fingers
+              </span>
+              {stats.predicted && <span className="hud-mono">· predicted</span>}
+            </div>
+            <div className="hud-pill">
               <span>Position</span>
               <span className="hud-mono">
                 X {rootPosHUD.x.toFixed(2)} · Y {rootPosHUD.y.toFixed(2)} · Z {rootPosHUD.z.toFixed(2)}m
@@ -688,7 +715,7 @@ export default function App() {
           {isDraggingFile && (
             <div className="drop-overlay">
               <Upload size={34} />
-              <h3>Drop .GLB / .GLTF Model or Video File</h3>
+               <h3>Drop .GLB Model or Video File</h3>
               <span>Auto-normalizes scale and maps humanoid skeleton bones</span>
             </div>
           )}

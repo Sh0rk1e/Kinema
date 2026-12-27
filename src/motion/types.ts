@@ -11,10 +11,23 @@ export interface PoseFrame {
   landmarks: PoseLandmark[];      // Normalized 2D+Z image coordinates [0..1]
   worldLandmarks: PoseLandmark[]; // Metric 3D coordinates centered at hip midpoint (Y down in MediaPipe)
   timestamp: number;
+  /** Optional 468-point face mesh, including iris landmarks when visible. */
+  faceLandmarks?: PoseLandmark[];
+  /** Optional hand tracks. Each track contains all 21 MediaPipe hand landmarks. */
+  hands?: HandTrack[];
+  /** True when one or more landmarks were extrapolated during a brief dropout. */
+  predicted?: boolean;
   /** Optional explicit 3D world-space root position (Three.js Y-up meters). */
   rootPosition?: { x: number; y: number; z: number };
   /** Optional explicit world-space yaw rotation in radians around +Y. */
   rootYaw?: number;
+}
+
+export interface HandTrack {
+  handedness: 'Left' | 'Right' | 'Unknown';
+  landmarks: PoseLandmark[];
+  worldLandmarks: PoseLandmark[];
+  confidence: number;
 }
 
 export type InputSourceMode = 'demo' | 'webcam' | 'phone' | 'video';
@@ -78,6 +91,10 @@ export interface TrackingStats {
   totalJoints: number;
   modelStatus: 'idle' | 'loading' | 'ready' | 'error';
   trackingActive: boolean;
+  faceVisible?: boolean;
+  handsDetected?: number;
+  fingersTracked?: number;
+  predicted?: boolean;
   errorMessage?: string;
 }
 
@@ -180,4 +197,14 @@ export const POSE_CONNECTIONS: Array<[number, number]> = [
   [MP.RIGHT_ANKLE, MP.RIGHT_HEEL],
   [MP.RIGHT_ANKLE, MP.RIGHT_FOOT_INDEX],
   [MP.RIGHT_HEEL, MP.RIGHT_FOOT_INDEX],
+];
+
+/** MediaPipe hand landmark topology (wrist, then five four-point finger chains). */
+export const HAND_CONNECTIONS: Array<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [0, 9], [9, 10], [10, 11], [11, 12],
+  [0, 13], [13, 14], [14, 15], [15, 16],
+  [0, 17], [17, 18], [18, 19], [19, 20],
+  [5, 9], [9, 13], [13, 17],
 ];
