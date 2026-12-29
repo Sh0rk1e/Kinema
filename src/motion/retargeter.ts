@@ -14,15 +14,25 @@ import {
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
 const _vC = new THREE.Vector3();
+const _vD = new THREE.Vector3();
+const _vE = new THREE.Vector3();
+const _vF = new THREE.Vector3();
+const _vG = new THREE.Vector3();
+const _vH = new THREE.Vector3();
+const _vI = new THREE.Vector3();
 const _vDir = new THREE.Vector3();
 const _vUp = new THREE.Vector3();
 const _vRight = new THREE.Vector3();
 const _vFwd = new THREE.Vector3();
+const _yAxis = new THREE.Vector3(0, 1, 0);
 const _mBasis = new THREE.Matrix4();
 const _qDelta = new THREE.Quaternion();
+const _qBasis = new THREE.Quaternion();
+const _qYaw = new THREE.Quaternion();
 const _qTargetWorld = new THREE.Quaternion();
 const _qParentWorld = new THREE.Quaternion();
 const _qTargetLocal = new THREE.Quaternion();
+const _tmpEyeCenter: PoseLandmark = { x: 0, y: 0, z: 0 };
 
 /**
  * Converts a MediaPipe world landmark (Y-down, right-handed; subject left is +X)
@@ -342,7 +352,7 @@ export class MotionRetargeter {
 
       // Rotate desired direction by worldRoot yaw so limbs follow heading cleanly
       if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
-        _vDir.applyAxisAngle(_vUp.set(0, 1, 0), this.currentRootYaw);
+        _vDir.applyAxisAngle(_yAxis, this.currentRootYaw);
       }
 
       // World delta rotation from bone's rest direction to tracked direction
@@ -375,29 +385,29 @@ export class MotionRetargeter {
       alignDirection(key, _vA, _vB, slerpFactor);
     };
 
+    const hasTorsoLandmarks = visOk(L_HIP, R_HIP, L_SHOULDER, R_SHOULDER);
+    if (hasTorsoLandmarks) {
+      pt(L_HIP, _vA);
+      pt(R_HIP, _vB);
+      pt(L_SHOULDER, _vD);
+      pt(R_SHOULDER, _vE);
+      _vC.addVectors(_vA, _vB).multiplyScalar(0.5); // hipCenter
+      _vF.addVectors(_vD, _vE).multiplyScalar(0.5); // shCenter
+      _vG.subVectors(_vF, _vC); // spineUp
+    }
+
     // --- 1. HIPS (Pelvis orientation; world translation handled on worldRoot) ---
     const hipsData = restData.hips;
-    if (hipsData && visOk(L_HIP, R_HIP, L_SHOULDER, R_SHOULDER)) {
-      const lHip = pt(L_HIP, _vA);
-      const rHip = pt(R_HIP, _vB);
-      const hipCenter = _vC.addVectors(lHip, rHip).multiplyScalar(0.5);
+    if (hipsData && hasTorsoLandmarks) {
+      _vH.subVectors(_vA, _vB); // hipRight
 
-      const hipRight = new THREE.Vector3().subVectors(lHip, rHip);
-      const lSh = pt(L_SHOULDER, new THREE.Vector3());
-      const rSh = pt(R_SHOULDER, new THREE.Vector3());
-      const shCenter = new THREE.Vector3().addVectors(lSh, rSh).multiplyScalar(0.5);
-      const spineUp = new THREE.Vector3().subVectors(shCenter, hipCenter);
-
-      if (hipRight.lengthSq() > 1e-5 && spineUp.lengthSq() > 1e-5) {
-        const currentBasis = basisQuaternion(hipRight, spineUp, new THREE.Quaternion());
+      if (_vH.lengthSq() > 1e-5 && _vG.lengthSq() > 1e-5) {
+        basisQuaternion(_vH, _vG, _qBasis);
         if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
-          const yawQ = new THREE.Quaternion().setFromAxisAngle(
-            new THREE.Vector3(0, 1, 0),
-            this.currentRootYaw
-          );
-          currentBasis.premultiply(yawQ);
+          _qYaw.setFromAxisAngle(_yAxis, this.currentRootYaw);
+          _qBasis.premultiply(_qYaw);
         }
-        _qTargetWorld.multiplyQuaternions(currentBasis, hipsData.restWorldQuaternion);
+        _qTargetWorld.multiplyQuaternions(_qBasis, hipsData.restWorldQuaternion);
 
         const parent = hipsData.bone.parent;
         if (parent) {
@@ -413,45 +423,33 @@ export class MotionRetargeter {
 
       // Keep local hips at rest position when worldRoot carries global translation
       if (!worldRoot) {
-        const targetPos = new THREE.Vector3(
+        _vI.set(
           hipsData.restLocalPosition.x,
           hipsData.restLocalPosition.y + settings.hipOffsetY,
           hipsData.restLocalPosition.z
         );
-        hipsData.bone.position.lerp(targetPos, alpha);
+        hipsData.bone.position.lerp(_vI, alpha);
       } else {
         hipsData.bone.position.copy(hipsData.restLocalPosition);
       }
 
-      hipsData.bone.updateMatrixWorld(true);
+      hipsData.bone.updateMatrixWorld(false);
     }
 
     // --- 2. SPINE & CHEST ---
-    if (visOk(L_HIP, R_HIP, L_SHOULDER, R_SHOULDER)) {
-      const lHip = pt(L_HIP, new THREE.Vector3());
-      const rHip = pt(R_HIP, new THREE.Vector3());
-      const lSh = pt(L_SHOULDER, new THREE.Vector3());
-      const rSh = pt(R_SHOULDER, new THREE.Vector3());
-      const hipCenter = lHip.clone().add(rHip).multiplyScalar(0.5);
-      const shCenter = lSh.clone().add(rSh).multiplyScalar(0.5);
+    if (hasTorsoLandmarks) {
+      _vH.subVectors(_vD, _vE); // shRight
 
-      const spineUp = shCenter.clone().sub(hipCenter);
-      const shRight = lSh.clone().sub(rSh);
-
-      if (spineUp.lengthSq() > 1e-5 && shRight.lengthSq() > 1e-5) {
-        const spineBasis = basisQuaternion(shRight, spineUp, new THREE.Quaternion());
+      if (_vG.lengthSq() > 1e-5 && _vH.lengthSq() > 1e-5) {
+        basisQuaternion(_vH, _vG, _qBasis);
         if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
-          spineBasis.premultiply(
-            new THREE.Quaternion().setFromAxisAngle(
-              new THREE.Vector3(0, 1, 0),
-              this.currentRootYaw
-            )
-          );
+          _qYaw.setFromAxisAngle(_yAxis, this.currentRootYaw);
+          _qBasis.premultiply(_qYaw);
         }
         const applyTorsoBone = (key: RigBoneKey, blend: number) => {
           const data = restData[key];
           if (!data) return;
-          _qTargetWorld.multiplyQuaternions(spineBasis, data.restWorldQuaternion);
+          _qTargetWorld.multiplyQuaternions(_qBasis, data.restWorldQuaternion);
           const parent = data.bone.parent;
           if (parent) {
             parent.updateWorldMatrix(true, false);
@@ -472,32 +470,29 @@ export class MotionRetargeter {
 
     // --- 3. NECK & HEAD ---
     if (visOk(L_SHOULDER, R_SHOULDER, MP.NOSE)) {
-      const lSh = pt(L_SHOULDER, new THREE.Vector3());
-      const rSh = pt(R_SHOULDER, new THREE.Vector3());
-      const shCenter = lSh.add(rSh).multiplyScalar(0.5);
-      const nose = pt(MP.NOSE, new THREE.Vector3());
-      const headUp = nose.clone().sub(shCenter);
+      pt(L_SHOULDER, _vD);
+      pt(R_SHOULDER, _vE);
+      _vF.addVectors(_vD, _vE).multiplyScalar(0.5); // shCenter
+      pt(MP.NOSE, _vC);
+      _vG.subVectors(_vC, _vF); // headUp
 
-      let headRight: THREE.Vector3;
       if (visOk(L_EAR, R_EAR)) {
-        headRight = pt(L_EAR, new THREE.Vector3()).sub(pt(R_EAR, new THREE.Vector3()));
+        pt(L_EAR, _vA);
+        pt(R_EAR, _vB);
+        _vH.subVectors(_vA, _vB); // headRight
       } else {
-        headRight = pt(L_SHOULDER, new THREE.Vector3()).sub(pt(R_SHOULDER, new THREE.Vector3()));
+        _vH.subVectors(_vD, _vE); // shoulderRight fallback
       }
 
-      if (headUp.lengthSq() > 1e-5 && headRight.lengthSq() > 1e-5) {
-        const headBasis = basisQuaternion(headRight, headUp, new THREE.Quaternion());
+      if (_vG.lengthSq() > 1e-5 && _vH.lengthSq() > 1e-5) {
+        basisQuaternion(_vH, _vG, _qBasis);
         if (worldRoot && Math.abs(this.currentRootYaw) > 1e-4) {
-          headBasis.premultiply(
-            new THREE.Quaternion().setFromAxisAngle(
-              new THREE.Vector3(0, 1, 0),
-              this.currentRootYaw
-            )
-          );
+          _qYaw.setFromAxisAngle(_yAxis, this.currentRootYaw);
+          _qBasis.premultiply(_qYaw);
         }
         const headData = restData.head;
         if (headData) {
-          _qTargetWorld.multiplyQuaternions(headBasis, headData.restWorldQuaternion);
+          _qTargetWorld.multiplyQuaternions(_qBasis, headData.restWorldQuaternion);
           const parent = headData.bone.parent;
           if (parent) {
             parent.updateWorldMatrix(true, false);
@@ -554,6 +549,42 @@ export class MotionRetargeter {
       }
     };
     for (const hand of frame.hands ?? []) applyTrackedHand(hand);
+
+    // --- 4c. EYES (iris gaze; requires the 478-point refined face mesh) ---
+    const face = frame.faceLandmarks;
+    if (face && face.length >= 478) {
+      const eyes: Array<{ key: RigBoneKey; outer: number; inner: number; iris: number }> = mirror
+        ? [
+            { key: 'leftEye', outer: 33, inner: 133, iris: 468 },
+            { key: 'rightEye', outer: 263, inner: 362, iris: 473 },
+          ]
+        : [
+            { key: 'leftEye', outer: 263, inner: 362, iris: 473 },
+            { key: 'rightEye', outer: 33, inner: 133, iris: 468 },
+          ];
+      for (const { key, outer, inner, iris } of eyes) {
+        const outerPoint = face[outer];
+        const innerPoint = face[inner];
+        const irisPoint = face[iris];
+        if (!outerPoint || !innerPoint || !irisPoint) continue;
+        if (![outerPoint, innerPoint, irisPoint].every((point) =>
+          Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z)
+        )) continue;
+
+        const eyeWidth = Math.hypot(innerPoint.x - outerPoint.x, innerPoint.y - outerPoint.y);
+        if (eyeWidth < 1e-4) continue;
+        const centerX = (outerPoint.x + innerPoint.x) * 0.5;
+        const centerY = (outerPoint.y + innerPoint.y) * 0.5;
+        const gazeX = THREE.MathUtils.clamp((irisPoint.x - centerX) / eyeWidth * 2, -0.65, 0.65);
+        const gazeY = THREE.MathUtils.clamp((centerY - irisPoint.y) / eyeWidth * 2, -0.45, 0.45);
+        _tmpEyeCenter.x = centerX;
+        _tmpEyeCenter.y = centerY;
+        _tmpEyeCenter.z = outerPoint.z;
+        landmarkToThree(_tmpEyeCenter, mirror, _vA);
+        _vB.set(gazeX, gazeY, 1).normalize().add(_vA);
+        alignDirection(key, _vA, _vB, alpha * 0.65);
+      }
+    }
 
     // --- 5. LEGS (optional toggle for upper-body webcam setups) ---
     if (settings.lowerBody) {

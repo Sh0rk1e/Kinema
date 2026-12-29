@@ -50,6 +50,18 @@ const BONE_PATTERNS: Record<HumanoidBoneKey, RegExp[]> = {
     /^def[-_.]?head$/i,
     /^j_bip_c_head$/i,
   ],
+  leftEye: [
+    /^(mixamorig[:_]?|j_bip_l_)?left[-_.\s]?eye(?:ball)?$/i,
+    /^eye[-_.\s]?l$/i,
+    /^l[-_.\s]?eye$/i,
+    /^j_bip_l_eye$/i,
+  ],
+  rightEye: [
+    /^(mixamorig[:_]?|j_bip_r_)?right[-_.\s]?eye(?:ball)?$/i,
+    /^eye[-_.\s]?r$/i,
+    /^r[-_.\s]?eye$/i,
+    /^j_bip_r_eye$/i,
+  ],
   leftUpperArm: [
     /^(mixamorig[:_]?)?leftarm$/i,
     /^left[-_.\s]?upper[-_.\s]?arm$/i,
@@ -325,6 +337,8 @@ export function captureRestPose(
     leftFoot: new THREE.Vector3(0, -0.2, 1).normalize(),
     rightFoot: new THREE.Vector3(0, -0.2, 1).normalize(),
     head: new THREE.Vector3(0, 1, 0),
+    leftEye: new THREE.Vector3(0, 0, 1),
+    rightEye: new THREE.Vector3(0, 0, 1),
   };
 
   for (const [k, dir] of Object.entries(defaultDirs)) {

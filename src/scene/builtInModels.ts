@@ -26,7 +26,7 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     color: isCyber ? 0x16202e : 0xc8d2de,
     roughness: isCyber ? 0.25 : 0.48,
     metalness: isCyber ? 0.82 : 0.12,
-    transparent: true,
+    transparent: false,
     opacity: 1,
   });
 
@@ -34,7 +34,7 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     color: isCyber ? 0x0b121c : 0x334155,
     roughness: isCyber ? 0.35 : 0.55,
     metalness: isCyber ? 0.7 : 0.25,
-    transparent: true,
+    transparent: false,
     opacity: 1,
   });
 
@@ -44,9 +44,18 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     emissiveIntensity: isCyber ? 1.2 : 0.35,
     roughness: 0.2,
     metalness: 0.5,
-    transparent: true,
+    transparent: false,
     opacity: 1,
   });
+  const eyeWhiteMat = new THREE.MeshStandardMaterial({
+    color: isCyber ? 0x94a3b8 : 0xf1f5f9,
+    roughness: 0.3,
+    metalness: isCyber ? 0.18 : 0.02,
+  });
+
+  // Reuse unit sphere geometry scaled per joint/eye to cut GPU memory & uploads
+  const unitSphereGeo = new THREE.SphereGeometry(1, 14, 10);
+  const unitCapsuleGeo = new THREE.CapsuleGeometry(1, 1, 4, 8);
 
   const addMesh = (
     parent: THREE.Object3D,
@@ -54,12 +63,13 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     mat: THREE.Material,
     x = 0,
     y = 0,
-    z = 0
+    z = 0,
+    shadows = true
   ) => {
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z);
-    m.castShadow = true;
-    m.receiveShadow = true;
+    m.castShadow = shadows;
+    m.receiveShadow = shadows;
     parent.add(m);
     meshes.push(m);
     return m;
@@ -81,11 +91,16 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
   };
 
   const addJointSphere = (parent: THREE.Object3D, radius: number, useAccent = false) => {
-    addMesh(
+    const m = addMesh(
       parent,
-      new THREE.SphereGeometry(radius, 16, 12),
-      useAccent ? accentMat : secondaryMat
+      unitSphereGeo,
+      useAccent ? accentMat : secondaryMat,
+      0,
+      0,
+      0,
+      true
     );
+    m.scale.setScalar(radius);
   };
 
   // --- HIPS (Root at y = 0.96m) ---
@@ -131,29 +146,40 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     const finGeo = new THREE.BoxGeometry(0.022, 0.12, 0.16);
     addMesh(head, finGeo, secondaryMat, 0, 0.22, -0.01);
   }
+  const buildEye = (side: 'Left' | 'Right', sign: 1 | -1) => {
+    const eye = makeBone(`${side}Eye`, head, sign * 0.04, 0.16, 0.108);
+    const white = addMesh(eye, unitSphereGeo, eyeWhiteMat, 0, 0, 0, false);
+    white.scale.setScalar(0.021);
+    const iris = addMesh(eye, unitSphereGeo, accentMat, 0, 0, 0.017, false);
+    iris.scale.setScalar(0.0105);
+    const pupil = addMesh(eye, unitSphereGeo, secondaryMat, 0, 0, 0.025, false);
+    pupil.scale.setScalar(0.0045);
+  };
+  buildEye('Left', 1);
+  buildEye('Right', -1);
 
   // --- ARMS (facing +Z: Left = +X, Right = -X) ---
   const buildArm = (side: 'Left' | 'Right', sign: 1 | -1) => {
     const upperArm = makeBone(`${side}UpperArm`, chest, sign * 0.22, 0.23, 0);
     addJointSphere(upperArm, 0.058, isCyber);
-    const uGeo = new THREE.CapsuleGeometry(0.044, 0.2, 8, 12);
+    const uGeo = new THREE.CapsuleGeometry(0.044, 0.2, 6, 10);
     addMesh(upperArm, uGeo, primaryMat, 0, -0.14, 0);
 
     const lowerArm = makeBone(`${side}LowerArm`, upperArm, 0, -0.28, 0);
     addJointSphere(lowerArm, 0.044, true);
-    const lGeo = new THREE.CapsuleGeometry(0.036, 0.18, 8, 12);
+    const lGeo = new THREE.CapsuleGeometry(0.036, 0.18, 6, 10);
     addMesh(lowerArm, lGeo, primaryMat, 0, -0.13, 0);
     if (isCyber) {
-      const cuffGeo = new THREE.TorusGeometry(0.04, 0.008, 8, 16);
+      const cuffGeo = new THREE.TorusGeometry(0.04, 0.008, 6, 14);
       cuffGeo.rotateX(Math.PI / 2);
-      addMesh(lowerArm, cuffGeo, accentMat, 0, -0.23, 0);
+      addMesh(lowerArm, cuffGeo, accentMat, 0, -0.23, 0, false);
     }
 
     const hand = makeBone(`${side}Hand`, lowerArm, 0, -0.26, 0);
     const handGeo = new THREE.BoxGeometry(0.105, 0.13, 0.115);
     addMesh(hand, handGeo, secondaryMat, 0, -0.065, 0.02);
 
-    // Small articulated finger chains make the built-in rigs useful for hand tracking too.
+    // Small articulated finger chains (shared capsule geometry, no shadow casting for speed)
     const makeFinger = (
       finger: 'Thumb' | 'Index' | 'Middle' | 'Ring' | 'Pinky',
       x: number,
@@ -163,11 +189,14 @@ export function createBuiltInModel(style: BuiltInModelId): BuiltInRigResult {
     ) => {
       const [proximalLength, intermediateLength, distalLength] = lengths;
       const proximal = makeBone(`${side}${finger}Proximal`, hand, x, -0.08, z);
-      addMesh(proximal, new THREE.CapsuleGeometry(0.012, proximalLength, 5, 8), primaryMat, 0, -proximalLength / 2, 0);
+      const pm = addMesh(proximal, unitCapsuleGeo, primaryMat, 0, -proximalLength / 2, 0, false);
+      pm.scale.set(0.012, proximalLength * 0.5, 0.012);
       const intermediate = makeBone(`${side}${finger}Intermediate`, proximal, bendX, -proximalLength, 0.008);
-      addMesh(intermediate, new THREE.CapsuleGeometry(0.010, intermediateLength, 5, 8), primaryMat, 0, -intermediateLength / 2, 0);
+      const im = addMesh(intermediate, unitCapsuleGeo, primaryMat, 0, -intermediateLength / 2, 0, false);
+      im.scale.set(0.010, intermediateLength * 0.5, 0.010);
       const distal = makeBone(`${side}${finger}Distal`, intermediate, bendX * 0.45, -intermediateLength, 0.004);
-      addMesh(distal, new THREE.CapsuleGeometry(0.009, distalLength, 5, 8), secondaryMat, 0, -distalLength / 2, 0);
+      const dm = addMesh(distal, unitCapsuleGeo, secondaryMat, 0, -distalLength / 2, 0, false);
+      dm.scale.set(0.009, distalLength * 0.5, 0.009);
     };
     makeFinger('Thumb', sign * 0.062, 0.045, [0.042, 0.034, 0.026], sign * -0.024);
     makeFinger('Index', sign * 0.033, 0.070, [0.060, 0.047, 0.034], sign * -0.004);

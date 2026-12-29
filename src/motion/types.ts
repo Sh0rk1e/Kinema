@@ -5,13 +5,15 @@ export interface PoseLandmark {
   y: number;
   z: number;
   visibility?: number;
+  /** Internal marker: this point was extrapolated, not observed by a detector. */
+  predicted?: boolean;
 }
 
 export interface PoseFrame {
   landmarks: PoseLandmark[];      // Normalized 2D+Z image coordinates [0..1]
   worldLandmarks: PoseLandmark[]; // Metric 3D coordinates centered at hip midpoint (Y down in MediaPipe)
   timestamp: number;
-  /** Optional 468-point face mesh, including iris landmarks when visible. */
+  /** Optional 478-point refined face mesh, including both iris landmark groups. */
   faceLandmarks?: PoseLandmark[];
   /** Optional hand tracks. Each track contains all 21 MediaPipe hand landmarks. */
   hands?: HandTrack[];
@@ -32,7 +34,7 @@ export interface HandTrack {
 
 export type InputSourceMode = 'demo' | 'webcam' | 'phone' | 'video';
 
-export type BuiltInModelId = 'human' | 'cyber';
+export type BuiltInModelId = 'cyber' | 'me2' | 'human';
 
 export type DemoMotionId = 'wave' | 'jacks' | 'squat' | 'walk' | 'taichi';
 
@@ -42,6 +44,8 @@ export type HumanoidBoneKey =
   | 'chest'
   | 'neck'
   | 'head'
+  | 'leftEye'
+  | 'rightEye'
   | 'leftUpperArm'
   | 'leftLowerArm'
   | 'leftHand'
@@ -85,6 +89,10 @@ export interface RetargetSettings {
   rootMotion: boolean;
   lowerBody: boolean;
   followCamera: boolean;
+  enableFaceTracking: boolean;
+  enableHandTracking: boolean;
+  lowSpecMode: boolean;
+  trackingMaxFps: number;
   smoothing: number;       // 0.0 (snappy) to 0.92 (very smooth)
   confidenceThreshold: number; // 0.0 to 1.0
   motionScale: number;     // multiplier for 3D space translation
@@ -117,6 +125,8 @@ export const HUMANOID_BONE_LABELS: Record<HumanoidBoneKey, string> = {
   chest: 'Chest / Upper Spine',
   neck: 'Neck',
   head: 'Head',
+  leftEye: 'Left Eye',
+  rightEye: 'Right Eye',
   leftUpperArm: 'Left Upper Arm',
   leftLowerArm: 'Left Forearm',
   leftHand: 'Left Hand',

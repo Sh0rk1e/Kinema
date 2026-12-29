@@ -8,33 +8,47 @@ import { landmarkToThree } from '../motion/retargeter';
  */
 export class Skeleton3DOverlay {
   public readonly group = new THREE.Group();
-  private jointMeshes: THREE.Mesh[] = [];
-  private handJointMeshes: THREE.Mesh[] = [];
+  private jointInstanced: THREE.InstancedMesh;
+  private handJointInstanced: THREE.InstancedMesh;
+  private jointGeo: THREE.SphereGeometry;
+  private jointMat: THREE.MeshBasicMaterial;
+  private handJointGeo: THREE.SphereGeometry;
+  private handJointMat: THREE.MeshBasicMaterial;
   private lineSegments: THREE.LineSegments;
   private linePositions: Float32Array;
   private handLineSegments: THREE.LineSegments;
   private handLinePositions: Float32Array;
   private tmpVec = new THREE.Vector3();
+  private tmpMatrix = new THREE.Matrix4();
+  private hiddenMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
 
   constructor() {
     this.group.name = 'TrackedSkeleton3D';
     // Position slightly to the left of the character for clear side-by-side comparison
     this.group.position.set(-1.35, 0.96, 0);
 
-    const jointGeo = new THREE.SphereGeometry(0.022, 10, 8);
-    const jointMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
-    const handMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+    this.jointGeo = new THREE.SphereGeometry(0.022, 8, 6);
+    this.jointMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.jointInstanced = new THREE.InstancedMesh(this.jointGeo, this.jointMat, 33);
+    this.jointInstanced.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.jointInstanced.frustumCulled = false;
 
+    const bodyColor = new THREE.Color(0x22d3ee);
+    const extremityColor = new THREE.Color(0xf59e0b);
     for (let i = 0; i < 33; i++) {
       const isExtremity = i >= 15 && i <= 22;
-      const m = new THREE.Mesh(jointGeo, isExtremity ? handMat : jointMat);
-      this.group.add(m);
-      this.jointMeshes.push(m);
+      this.jointInstanced.setColorAt(i, isExtremity ? extremityColor : bodyColor);
+      this.jointInstanced.setMatrixAt(i, this.hiddenMatrix);
     }
+    this.jointInstanced.instanceMatrix.needsUpdate = true;
+    if (this.jointInstanced.instanceColor) this.jointInstanced.instanceColor.needsUpdate = true;
+    this.group.add(this.jointInstanced);
 
     this.linePositions = new Float32Array(POSE_CONNECTIONS.length * 2 * 3);
     const lineGeo = new THREE.BufferGeometry();
-    lineGeo.setAttribute('position', new THREE.BufferAttribute(this.linePositions, 3));
+    const lineAttr = new THREE.BufferAttribute(this.linePositions, 3);
+    lineAttr.setUsage(THREE.DynamicDrawUsage);
+    lineGeo.setAttribute('position', lineAttr);
     const lineMat = new THREE.LineBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
@@ -43,17 +57,22 @@ export class Skeleton3DOverlay {
     this.lineSegments = new THREE.LineSegments(lineGeo, lineMat);
     this.group.add(this.lineSegments);
 
-    const handJointGeo = new THREE.SphereGeometry(0.014, 8, 6);
-    const handJointMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+    this.handJointGeo = new THREE.SphereGeometry(0.014, 6, 4);
+    this.handJointMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+    this.handJointInstanced = new THREE.InstancedMesh(this.handJointGeo, this.handJointMat, 42);
+    this.handJointInstanced.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.handJointInstanced.frustumCulled = false;
     for (let i = 0; i < 42; i++) {
-      const mesh = new THREE.Mesh(handJointGeo, handJointMat);
-      mesh.visible = false;
-      this.group.add(mesh);
-      this.handJointMeshes.push(mesh);
+      this.handJointInstanced.setMatrixAt(i, this.hiddenMatrix);
     }
+    this.handJointInstanced.instanceMatrix.needsUpdate = true;
+    this.group.add(this.handJointInstanced);
+
     this.handLinePositions = new Float32Array(HAND_CONNECTIONS.length * 2 * 3 * 2);
     const handLineGeo = new THREE.BufferGeometry();
-    handLineGeo.setAttribute('position', new THREE.BufferAttribute(this.handLinePositions, 3));
+    const handLineAttr = new THREE.BufferAttribute(this.handLinePositions, 3);
+    handLineAttr.setUsage(THREE.DynamicDrawUsage);
+    handLineGeo.setAttribute('position', handLineAttr);
     this.handLineSegments = new THREE.LineSegments(
       handLineGeo,
       new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.9 })
@@ -70,14 +89,16 @@ export class Skeleton3DOverlay {
     const w = frame.worldLandmarks;
     for (let i = 0; i < 33; i++) {
       const lm = w[i];
-      const mesh = this.jointMeshes[i];
       const visible = (lm.visibility ?? 1) >= threshold;
-      mesh.visible = visible;
       if (visible) {
         landmarkToThree(lm, mirror, this.tmpVec);
-        mesh.position.copy(this.tmpVec);
+        this.tmpMatrix.makeTranslation(this.tmpVec.x, this.tmpVec.y, this.tmpVec.z);
+        this.jointInstanced.setMatrixAt(i, this.tmpMatrix);
+      } else {
+        this.jointInstanced.setMatrixAt(i, this.hiddenMatrix);
       }
     }
+    this.jointInstanced.instanceMatrix.needsUpdate = true;
 
     let ptr = 0;
     for (let i = 0; i < POSE_CONNECTIONS.length; i++) {
@@ -95,52 +116,59 @@ export class Skeleton3DOverlay {
         this.linePositions[ptr++] = this.tmpVec.y;
         this.linePositions[ptr++] = this.tmpVec.z;
       } else {
-        // Collapse segment if either joint is below threshold
         for (let k = 0; k < 6; k++) this.linePositions[ptr++] = 0;
       }
     }
     const attr = this.lineSegments.geometry.getAttribute('position') as THREE.BufferAttribute;
     attr.needsUpdate = true;
 
-    let handPtr = 0;
-    for (let handIndex = 0; handIndex < 2; handIndex++) {
-      const hand = frame.hands?.[handIndex];
-      const landmarks = hand?.worldLandmarks ?? [];
-      for (let i = 0; i < 21; i++) {
-        const mesh = this.handJointMeshes[handIndex * 21 + i];
-        const lm = landmarks[i];
-        mesh.visible = Boolean(lm && (lm.visibility ?? 1) >= threshold);
-        if (mesh.visible) {
-          landmarkToThree(lm, mirror, this.tmpVec);
-          mesh.position.copy(this.tmpVec);
+    const hasHands = Boolean(frame.hands?.length);
+    this.handJointInstanced.visible = hasHands;
+    this.handLineSegments.visible = hasHands;
+    if (hasHands) {
+      let handPtr = 0;
+      for (let handIndex = 0; handIndex < 2; handIndex++) {
+        const hand = frame.hands?.[handIndex];
+        const landmarks = hand?.worldLandmarks ?? [];
+        for (let i = 0; i < 21; i++) {
+          const lm = landmarks[i];
+          const idx = handIndex * 21 + i;
+          if (lm && (lm.visibility ?? 1) >= threshold) {
+            landmarkToThree(lm, mirror, this.tmpVec);
+            this.tmpMatrix.makeTranslation(this.tmpVec.x, this.tmpVec.y, this.tmpVec.z);
+            this.handJointInstanced.setMatrixAt(idx, this.tmpMatrix);
+          } else {
+            this.handJointInstanced.setMatrixAt(idx, this.hiddenMatrix);
+          }
+        }
+        for (const [a, b] of HAND_CONNECTIONS) {
+          const lmA = landmarks[a];
+          const lmB = landmarks[b];
+          if (lmA && lmB && (lmA.visibility ?? 1) >= threshold && (lmB.visibility ?? 1) >= threshold) {
+            landmarkToThree(lmA, mirror, this.tmpVec);
+            this.handLinePositions[handPtr++] = this.tmpVec.x;
+            this.handLinePositions[handPtr++] = this.tmpVec.y;
+            this.handLinePositions[handPtr++] = this.tmpVec.z;
+            landmarkToThree(lmB, mirror, this.tmpVec);
+            this.handLinePositions[handPtr++] = this.tmpVec.x;
+            this.handLinePositions[handPtr++] = this.tmpVec.y;
+            this.handLinePositions[handPtr++] = this.tmpVec.z;
+          } else {
+            for (let k = 0; k < 6; k++) this.handLinePositions[handPtr++] = 0;
+          }
         }
       }
-      for (const [a, b] of HAND_CONNECTIONS) {
-        const lmA = landmarks[a];
-        const lmB = landmarks[b];
-        if (lmA && lmB && (lmA.visibility ?? 1) >= threshold && (lmB.visibility ?? 1) >= threshold) {
-          landmarkToThree(lmA, mirror, this.tmpVec);
-          this.handLinePositions[handPtr++] = this.tmpVec.x;
-          this.handLinePositions[handPtr++] = this.tmpVec.y;
-          this.handLinePositions[handPtr++] = this.tmpVec.z;
-          landmarkToThree(lmB, mirror, this.tmpVec);
-          this.handLinePositions[handPtr++] = this.tmpVec.x;
-          this.handLinePositions[handPtr++] = this.tmpVec.y;
-          this.handLinePositions[handPtr++] = this.tmpVec.z;
-        } else {
-          for (let k = 0; k < 6; k++) this.handLinePositions[handPtr++] = 0;
-        }
-      }
+      this.handJointInstanced.instanceMatrix.needsUpdate = true;
+      const handAttr = this.handLineSegments.geometry.getAttribute('position') as THREE.BufferAttribute;
+      handAttr.needsUpdate = true;
     }
-    const handAttr = this.handLineSegments.geometry.getAttribute('position') as THREE.BufferAttribute;
-    handAttr.needsUpdate = true;
   }
 
   public dispose(): void {
-    this.jointMeshes.forEach((m) => {
-      m.geometry.dispose();
-    });
-    this.handJointMeshes.forEach((m) => m.geometry.dispose());
+    this.jointGeo.dispose();
+    this.jointMat.dispose();
+    this.handJointGeo.dispose();
+    this.handJointMat.dispose();
     this.lineSegments.geometry.dispose();
     (this.lineSegments.material as THREE.Material).dispose();
     this.handLineSegments.geometry.dispose();
@@ -179,30 +207,43 @@ export function drawPoseOverlay2D(
   }
   ctx.stroke();
 
-  // Draw landmark joints
-  for (let i = 0; i < 33; i++) {
+  // Batch body joints and extremity joints into two fills
+  ctx.fillStyle = '#e0f2fe';
+  ctx.beginPath();
+  for (let i = 0; i < 15; i++) {
     if ((lms[i].visibility ?? 1) < threshold) continue;
     const x = px(i);
     const y = py(i);
-    const isHandOrFoot = i >= 15 && i <= 32;
-    ctx.beginPath();
-    ctx.arc(x, y, isHandOrFoot ? 2.6 : 3.2, 0, Math.PI * 2);
-    ctx.fillStyle = isHandOrFoot ? '#f59e0b' : '#e0f2fe';
-    ctx.fill();
+    ctx.moveTo(x + 3.2, y);
+    ctx.arc(x, y, 3.2, 0, Math.PI * 2);
   }
+  ctx.fill();
+
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  for (let i = 15; i < 33; i++) {
+    if ((lms[i].visibility ?? 1) < threshold) continue;
+    const x = px(i);
+    const y = py(i);
+    ctx.moveTo(x + 2.6, y);
+    ctx.arc(x, y, 2.6, 0, Math.PI * 2);
+  }
+  ctx.fill();
 
   // Face mesh is intentionally reduced to eyes/iris for a readable PiP overlay.
   if (frame.faceLandmarks?.length) {
     ctx.fillStyle = '#a78bfa';
+    ctx.beginPath();
     const face = frame.faceLandmarks;
-    // Face Landmarker iris centers are 468 (left) and 473 (right) when present.
     for (const index of [468, 473]) {
       const lm = face[index];
       if (!lm) continue;
-      ctx.beginPath();
-      ctx.arc((mirror ? 1 - lm.x : lm.x) * width, lm.y * height, 2.2, 0, Math.PI * 2);
-      ctx.fill();
+      const x = (mirror ? 1 - lm.x : lm.x) * width;
+      const y = lm.y * height;
+      ctx.moveTo(x + 2.2, y);
+      ctx.arc(x, y, 2.2, 0, Math.PI * 2);
     }
+    ctx.fill();
   }
 
   // Draw all 21 landmarks for each detected hand, including every finger segment.
@@ -220,11 +261,15 @@ export function drawPoseOverlay2D(
       ctx.lineTo((mirror ? 1 - p2.x : p2.x) * width, p2.y * height);
     }
     ctx.stroke();
+
     ctx.fillStyle = ctx.strokeStyle;
+    ctx.beginPath();
     for (const lm of handLms) {
-      ctx.beginPath();
-      ctx.arc((mirror ? 1 - lm.x : lm.x) * width, lm.y * height, 2, 0, Math.PI * 2);
-      ctx.fill();
+      const x = (mirror ? 1 - lm.x : lm.x) * width;
+      const y = lm.y * height;
+      ctx.moveTo(x + 2, y);
+      ctx.arc(x, y, 2, 0, Math.PI * 2);
     }
+    ctx.fill();
   }
 }

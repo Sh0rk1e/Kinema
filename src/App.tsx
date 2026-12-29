@@ -30,6 +30,9 @@ import {
   DemoMotionId,
   HUMANOID_BONE_KEYS,
   HUMANOID_BONE_LABELS,
+  ALL_RIG_BONE_KEYS,
+  FINGER_BONE_KEYS,
+  FingerBoneKey,
   HumanoidBoneKey,
   InputSourceMode,
   PoseFrame,
@@ -37,7 +40,7 @@ import {
   TrackingStats,
 } from './motion/types';
 import { DEMO_MOTION_PRESETS, generateDemoPoseFrame } from './motion/demoMotions';
-import { BodyPoseTracker } from './motion/poseTracker';
+import type { BodyPoseTracker } from './motion/poseTracker';
 import { computePoseQuality } from './motion/retargeter';
 import { drawPoseOverlay2D } from './scene/skeletonOverlay';
 
@@ -48,6 +51,10 @@ const DEFAULT_SETTINGS: RetargetSettings = {
   rootMotion: true,
   lowerBody: true,
   followCamera: false,
+  enableFaceTracking: false,
+  enableHandTracking: false,
+  lowSpecMode: false,
+  trackingMaxFps: 24,
   smoothing: 0.58,
   confidenceThreshold: 0.45,
   motionScale: 1.0,
@@ -148,10 +155,12 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const phoneImgRef = useRef<HTMLImageElement>(null);
   const pipCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pipCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const trackerRef = useRef<BodyPoseTracker | null>(null);
+  const trackerModulePromiseRef = useRef<Promise<typeof import('./motion/poseTracker')> | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const cameraRequestRef = useRef(0);
-  const glbInputRef = useRef<HTMLInputElement>(null);
+  const modelInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
 
   const sourceModeRef = useRef(sourceMode);
@@ -196,15 +205,18 @@ export default function App() {
   }, []);
 
   const ensureTrackerReady = useCallback(async () => {
-    if (!trackerRef.current) {
-      trackerRef.current = new BodyPoseTracker();
-    }
     setStats((prev) => ({ ...prev, modelStatus: 'loading' }));
     try {
-      await trackerRef.current.init();
+      if (!trackerRef.current) {
+        trackerModulePromiseRef.current ??= import('./motion/poseTracker');
+        const { BodyPoseTracker: Tracker } = await trackerModulePromiseRef.current;
+        trackerRef.current ??= new Tracker();
+      }
+      await trackerRef.current.init(settingsRef.current.lowSpecMode);
       setStats((prev) => ({ ...prev, modelStatus: 'ready', errorMessage: undefined }));
       return true;
     } catch (err) {
+      if (!trackerRef.current) trackerModulePromiseRef.current = null;
       const msg =
         err instanceof Error
           ? `Pose model failed to load: ${err.message}`
@@ -339,6 +351,14 @@ export default function App() {
       const s = settingsRef.current;
       let frame: PoseFrame | null = null;
 
+      const detectOpts = {
+        enableFace: s.enableFaceTracking,
+        enableHands: s.enableHandTracking,
+        maxFps: s.lowSpecMode ? Math.min(s.trackingMaxFps, 18) : s.trackingMaxFps,
+        maxInputWidth: s.lowSpecMode ? 320 : 480,
+        preferCpu: s.lowSpecMode,
+      };
+
       if (mode === 'demo') {
         if (isPlayingRef.current) {
           demoClock += dt * demoSpeedRef.current;
@@ -350,7 +370,7 @@ export default function App() {
         const tracker = trackerRef.current;
         if (video && tracker && video.readyState >= 2) {
           try {
-            const detected = tracker.detect(video, now);
+            const detected = tracker.detect(video, now, detectOpts);
             if (detected) {
               frame = detected;
               latestPoseRef.current = detected;
@@ -367,7 +387,7 @@ export default function App() {
         const video = videoRef.current;
         if (phoneStreamActiveRef.current && img && tracker && img.complete && img.naturalWidth > 0) {
           try {
-            const detected = tracker.detect(img, now);
+            const detected = tracker.detect(img, now, detectOpts);
             if (detected) {
               frame = detected;
               latestPoseRef.current = detected;
@@ -380,7 +400,7 @@ export default function App() {
         } else if (!phoneStreamActiveRef.current && video && tracker && video.readyState >= 2) {
           // Virtual phone camera via getUserMedia (Continuity Camera / Camo / Iriun / EpocCam)
           try {
-            const detected = tracker.detect(video, now);
+            const detected = tracker.detect(video, now, detectOpts);
             if (detected) {
               frame = detected;
               latestPoseRef.current = detected;
@@ -393,17 +413,19 @@ export default function App() {
         }
       }
 
-      // Draw 2D skeleton overlay on the PiP canvas
+      // Draw 2D skeleton overlay on the PiP canvas (using cached 2D context)
       const canvas = pipCanvasRef.current;
       if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
+        if (!pipCtxRef.current) {
+          pipCtxRef.current = canvas.getContext('2d');
+        }
+        if (pipCtxRef.current) {
           drawPoseOverlay2D(
-            ctx,
+            pipCtxRef.current,
             frame,
             canvas.width,
             canvas.height,
-            mode === 'demo' ? s.mirror : s.mirror,
+            s.mirror,
             s.confidenceThreshold
           );
         }
@@ -453,12 +475,27 @@ export default function App() {
       return;
     }
     try {
-      await viewportRef.current?.loadCustomGLB(file);
+      const result = await viewportRef.current?.loadCustomGLB(file);
       updateSetting('modelType', 'custom');
       setActiveTab('bones');
+      if (result && !ALL_RIG_BONE_KEYS.some((key) => result.mapping[key])) {
+        setErrorBanner('No compatible bones were auto-detected. Check that the model has an armature, or map its joints manually in the Bones panel.');
+      }
     } catch {
       // Error already surfaced via callback
     }
+  };
+
+  const handleFBXFile = async (file: File) => {
+    setErrorBanner(null);
+    try {
+      const result = await viewportRef.current?.loadCustomFBX(file);
+      updateSetting('modelType', 'custom');
+      setActiveTab('bones');
+      if (result && !ALL_RIG_BONE_KEYS.some((key) => result.mapping[key])) {
+        setErrorBanner('No compatible bones were auto-detected. Check that the model has an armature, or map its joints manually in the Bones panel.');
+      }
+    } catch { /* Viewport shows the parser error. */ }
   };
 
   // Handle Video file loading
@@ -490,7 +527,7 @@ export default function App() {
     };
   }, [videoUrl]);
 
-  const handleBoneRemap = (key: HumanoidBoneKey, boneName: string) => {
+  const handleBoneRemap = (key: HumanoidBoneKey | FingerBoneKey, boneName: string) => {
     const next: BoneMapping = { ...boneMapping };
     if (!boneName) {
       delete next[key];
@@ -501,7 +538,10 @@ export default function App() {
     viewportRef.current?.applyBoneMapping(next);
   };
 
-  const mappedCount = HUMANOID_BONE_KEYS.filter((k) => Boolean(boneMapping[k])).length;
+  const mappedCount = ALL_RIG_BONE_KEYS.filter((k) => Boolean(boneMapping[k])).length;
+  const rigBoneLabel = (key: string) => key
+    .replace(/^(left|right)/, (_, side: string) => `${side === 'left' ? 'Left' : 'Right'} `)
+    .replace(/(Proximal|Intermediate|Distal)/, ' $1');
 
   const statusDotClass =
     stats.modelStatus === 'loading'
@@ -540,22 +580,25 @@ export default function App() {
         if (!file) return;
         if (/\.glb$/i.test(file.name)) {
           handleGLBFile(file);
+        } else if (/\.fbx$/i.test(file.name)) {
+          handleFBXFile(file);
         } else if (/\.(mp4|webm|mov|m4v|ogg)$/i.test(file.name)) {
           handleVideoFile(file);
         } else {
-        setErrorBanner('Drop a .glb 3D model or an .mp4/.webm video file.');
+          setErrorBanner('Drop a .glb/.fbx 3D model or an .mp4/.webm video file.');
         }
       }}
     >
       {/* Hidden File Inputs */}
       <input
-        ref={glbInputRef}
+        ref={modelInputRef}
         type="file"
-        accept=".glb"
+        accept=".glb,.fbx"
         hidden
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) handleGLBFile(f);
+          const file = e.target.files?.[0];
+          if (file && /\.fbx$/i.test(file.name)) handleFBXFile(file);
+          else if (file) handleGLBFile(file);
           e.target.value = '';
         }}
       />
@@ -613,9 +656,9 @@ export default function App() {
         </nav>
 
         <div className="topbar-actions">
-          <button className="btn" onClick={() => glbInputRef.current?.click()}>
+          <button className="btn" onClick={() => modelInputRef.current?.click()}>
             <Upload size={13} />
-            Load GLB
+            Load 3D Model
           </button>
           <button
             className="btn btn-accent"
@@ -668,7 +711,7 @@ export default function App() {
               <span>Model</span>
               <strong>{modelName}</strong>
               <span className="hud-mono">
-                {mappedCount}/{HUMANOID_BONE_KEYS.length} bones
+                {mappedCount}/{ALL_RIG_BONE_KEYS.length} bones
               </span>
             </div>
             <div className="hud-pill">
@@ -715,7 +758,7 @@ export default function App() {
           {isDraggingFile && (
             <div className="drop-overlay">
               <Upload size={34} />
-               <h3>Drop .GLB Model or Video File</h3>
+              <h3>Drop a .GLB or .FBX Model, or a Video</h3>
               <span>Auto-normalizes scale and maps humanoid skeleton bones</span>
             </div>
           )}
@@ -941,6 +984,23 @@ export default function App() {
                     </button>
                     <button
                       className={`model-card ${
+                        settings.modelType === 'builtin' && settings.builtInModel === 'me2'
+                          ? 'active'
+                          : ''
+                      }`}
+                      onClick={() =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          modelType: 'builtin',
+                          builtInModel: 'me2',
+                        }))
+                      }
+                    >
+                      <span className="model-card-title">Me2 Avatar</span>
+                      <span className="model-card-sub">Preset GLB character</span>
+                    </button>
+                    <button
+                      className={`model-card ${
                         settings.modelType === 'builtin' && settings.builtInModel === 'human'
                           ? 'active'
                           : ''
@@ -963,11 +1023,11 @@ export default function App() {
                   <div className="section-label">Custom 3D Model</div>
                   <button
                     className="upload-zone"
-                    onClick={() => glbInputRef.current?.click()}
+                    onClick={() => modelInputRef.current?.click()}
                   >
                     <Upload size={18} />
-                    <strong>Upload .GLB / .GLTF Character</strong>
-                    <span>Supports Mixamo, VRM, Rigify & generic rigs</span>
+                    <strong>Upload .GLB or .FBX Character</strong>
+                    <span>Rigged characters with body and finger bones</span>
                   </button>
                 </div>
 
@@ -1040,6 +1100,46 @@ export default function App() {
                     checked={settings.lowerBody}
                     onChange={(v) => updateSetting('lowerBody', v)}
                   />
+                </div>
+
+                <div className="panel-section">
+                  <div className="section-label">Performance & AI Load</div>
+                  <ToggleRow
+                    title="Low-Spec / Potato Mode"
+                    desc="Disable shadows, cap pixel ratio to 1× & lower ML input res"
+                    checked={settings.lowSpecMode}
+                    onChange={(v) => updateSetting('lowSpecMode', v)}
+                  />
+                  <ToggleRow
+                    title="Face / Eye Tracking"
+                    desc="Loads 478-point face model (off = much faster)"
+                    checked={settings.enableFaceTracking}
+                    onChange={(v) => updateSetting('enableFaceTracking', v)}
+                  />
+                  <ToggleRow
+                    title="Hand & Finger Tracking"
+                    desc="Loads dual-hand model (off = much faster)"
+                    checked={settings.enableHandTracking}
+                    onChange={(v) => updateSetting('enableHandTracking', v)}
+                  />
+                  <div className="slider-row" style={{ marginTop: 4 }}>
+                    <div className="slider-header">
+                      <span>AI Tracking Cap</span>
+                      <span className="slider-val">
+                        {settings.lowSpecMode
+                          ? `${Math.min(settings.trackingMaxFps, 18)} FPS`
+                          : `${settings.trackingMaxFps} FPS`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={10}
+                      max={60}
+                      step={2}
+                      value={settings.trackingMaxFps}
+                      onChange={(e) => updateSetting('trackingMaxFps', Number(e.target.value))}
+                    />
+                  </div>
                 </div>
 
                 <div className="panel-section">
@@ -1140,7 +1240,7 @@ export default function App() {
                 <div className="section-label">
                   <span>Skeleton Mapping</span>
                   <span className="hud-mono">
-                    {mappedCount}/{HUMANOID_BONE_KEYS.length}
+                    {mappedCount}/{ALL_RIG_BONE_KEYS.length}
                   </span>
                 </div>
                 <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.4 }}>
@@ -1170,6 +1270,20 @@ export default function App() {
                         </select>
                       </div>
                     );
+                  })}
+                  <div className="section-label" style={{ marginTop: 12 }}>Finger Chains</div>
+                  {FINGER_BONE_KEYS.map((key) => {
+                    const current = boneMapping[key] || '';
+                    return <div className="bone-row" key={key}>
+                      <div className="bone-label">
+                        <span className={`bone-dot ${current ? 'mapped' : 'missing'}`} />
+                        <span>{rigBoneLabel(key)}</span>
+                      </div>
+                      <select className="bone-select" value={current} onChange={(e) => handleBoneRemap(key, e.target.value)}>
+                        <option value="">— Unmapped —</option>
+                        {boneNames.map((name) => <option key={name} value={name}>{name}</option>)}
+                      </select>
+                    </div>;
                   })}
                 </div>
               </div>
@@ -1431,7 +1545,7 @@ export default function App() {
           </div>
 
           <div className="inspector-footer">
-            <span>Drag to orbit · Scroll to zoom · Drop .GLB anywhere</span>
+            <span>Drag to orbit · Scroll to zoom · Drop .GLB or .FBX anywhere</span>
           </div>
         </aside>
       </div>

@@ -2,6 +2,7 @@ import React, { useEffect, useImperativeHandle, useRef, forwardRef } from 'react
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import {
   BoneMapping,
   BoneRestData,
@@ -26,6 +27,7 @@ export interface Viewport3DHandle {
     boneNames: string[];
     mapping: BoneMapping;
   }>;
+  loadCustomFBX: (file: File) => Promise<{ name: string; boneNames: string[]; mapping: BoneMapping }>;
   applyBoneMapping: (mapping: BoneMapping) => void;
   resetCamera: () => void;
 }
@@ -49,6 +51,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
     const settingsRef = useRef(settings);
     settingsRef.current = settings;
 
+    const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+    const keyLightRef = useRef<THREE.DirectionalLight | null>(null);
     const sceneRef = useRef<THREE.Scene | null>(null);
     const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
     const controlsRef = useRef<OrbitControls | null>(null);
@@ -126,18 +130,27 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         obj.updateMatrixWorld(true);
       }
 
-      // Enable shadows & allow opacity control
+      // Enable shadows (respecting lowSpecMode) & allow opacity control without needless shader recompiles
+      const wantTransparent = settingsRef.current.meshOpacity < 0.99;
       obj.traverse((child) => {
         if ((child as THREE.Mesh).isMesh) {
           const mesh = child as THREE.Mesh;
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
+          if (!isCustom) {
+            // Preserve per-mesh shadow opt-outs on tiny parts (eyes, fingers)
+            mesh.castShadow = mesh.castShadow && !settingsRef.current.lowSpecMode;
+            mesh.receiveShadow = mesh.receiveShadow && !settingsRef.current.lowSpecMode;
+          } else {
+            mesh.castShadow = !settingsRef.current.lowSpecMode;
+            mesh.receiveShadow = !settingsRef.current.lowSpecMode;
+          }
           const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
           mats.forEach((m) => {
             if (m) {
-              m.transparent = settingsRef.current.meshOpacity < 0.99;
+              if (m.transparent !== wantTransparent) {
+                m.transparent = wantTransparent;
+                m.needsUpdate = true;
+              }
               m.opacity = settingsRef.current.meshOpacity;
-              m.needsUpdate = true;
             }
           });
         }
@@ -229,6 +242,21 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           URL.revokeObjectURL(url);
         }
       },
+      loadCustomFBX: async (file: File) => {
+        const url = URL.createObjectURL(file);
+        try {
+          const object = await new FBXLoader().loadAsync(url);
+          const cleanName = file.name.replace(/\.fbx$/i, '');
+          const result = setupModelObject(object, cleanName, true, true);
+          return { name: cleanName, boneNames: result.boneNames, mapping: result.mapping };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to parse FBX model.';
+          onError?.(msg);
+          throw err;
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      },
     }));
 
     // Initialize Three.js Scene once
@@ -251,16 +279,19 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       cameraRef.current = camera;
 
       const renderer = new THREE.WebGLRenderer({
-        antialias: true,
+        antialias: !settingsRef.current.lowSpecMode,
         powerPreference: 'high-performance',
       });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setPixelRatio(
+        settingsRef.current.lowSpecMode ? 1 : Math.min(window.devicePixelRatio, 1.5)
+      );
       renderer.setSize(container.clientWidth, container.clientHeight);
-      renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.enabled = !settingsRef.current.lowSpecMode;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.12;
       container.appendChild(renderer.domElement);
+      rendererRef.current = renderer;
 
       const controls = new OrbitControls(camera, renderer.domElement);
       controls.target.set(-0.22, 0.98, 0);
@@ -278,8 +309,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
       keyLight.position.set(2.8, 4.8, 3.6);
-      keyLight.castShadow = true;
-      keyLight.shadow.mapSize.set(2048, 2048);
+      keyLight.castShadow = !settingsRef.current.lowSpecMode;
+      keyLight.shadow.mapSize.set(1024, 1024);
       keyLight.shadow.camera.near = 0.5;
       keyLight.shadow.camera.far = 16;
       const d = 3.2;
@@ -289,6 +320,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       keyLight.shadow.camera.bottom = -d;
       keyLight.shadow.bias = -0.0005;
       scene.add(keyLight);
+      keyLightRef.current = keyLight;
 
       const rimLight = new THREE.DirectionalLight(0x22d3ee, 1.35);
       rimLight.position.set(-2.8, 2.6, -2.5);
@@ -356,15 +388,31 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       skeleton3DRef.current = skel3D;
 
       // Load initial built-in model
-      const builtIn = createBuiltInModel(settingsRef.current.builtInModel);
-      setupModelObject(
-        builtIn.root,
-        settingsRef.current.builtInModel === 'cyber'
-          ? 'Cyber Mannequin'
-          : 'Articulated Human',
-        false,
-        false
-      );
+      const initialId = settingsRef.current.builtInModel;
+      if (initialId === 'me2') {
+        const loader = new GLTFLoader();
+        loader
+          .loadAsync('./me2.glb')
+          .then((gltf) => {
+            if (!modelGroupRef.current) return;
+            gltf.scene.name = 'Me2Preset';
+            setupModelObject(gltf.scene, 'Me2 Avatar', false, true);
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Failed to load me2.glb preset.';
+            onError?.(msg);
+            const fallback = createBuiltInModel('cyber');
+            setupModelObject(fallback.root, 'Cyber Mannequin', false, false);
+          });
+      } else {
+        const builtIn = createBuiltInModel(initialId);
+        setupModelObject(
+          builtIn.root,
+          initialId === 'cyber' ? 'Cyber Mannequin' : 'Articulated Human',
+          false,
+          false
+        );
+      }
 
       // Resize observer
       const resizeObserver = new ResizeObserver(() => {
@@ -454,27 +502,79 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
     useEffect(() => {
       if (settings.modelType !== 'builtin') return;
       if (!modelGroupRef.current) return;
+
       const targetName =
-        settings.builtInModel === 'cyber' ? 'CyberMannequin' : 'ArticulatedHuman';
+        settings.builtInModel === 'cyber'
+          ? 'CyberMannequin'
+          : settings.builtInModel === 'me2'
+          ? 'Me2Preset'
+          : 'ArticulatedHuman';
+
       if (
         !customModelLoadedRef.current &&
         currentModelRef.current?.name === targetName
       ) {
         return;
       }
-      const builtIn = createBuiltInModel(settings.builtInModel);
-      setupModelObject(
-        builtIn.root,
-        settings.builtInModel === 'cyber'
-          ? 'Cyber Mannequin'
-          : 'Articulated Human',
-        false,
-        false
-      );
+
+      let cancelled = false;
+      if (settings.builtInModel === 'me2') {
+        const loader = new GLTFLoader();
+        loader
+          .loadAsync('./me2.glb')
+          .then((gltf) => {
+            if (cancelled || !modelGroupRef.current) return;
+            gltf.scene.name = 'Me2Preset';
+            setupModelObject(gltf.scene, 'Me2 Avatar', false, true);
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            const msg = err instanceof Error ? err.message : 'Failed to load me2.glb preset.';
+            onError?.(msg);
+          });
+      } else {
+        const builtIn = createBuiltInModel(settings.builtInModel);
+        setupModelObject(
+          builtIn.root,
+          settings.builtInModel === 'cyber'
+            ? 'Cyber Mannequin'
+            : 'Articulated Human',
+          false,
+          false
+        );
+      }
+
+      return () => {
+        cancelled = true;
+      };
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [settings.modelType, settings.builtInModel]);
 
-    // Sync visual toggles immediately
+    // Sync lowSpecMode renderer quality settings immediately
+    useEffect(() => {
+      const renderer = rendererRef.current;
+      const keyLight = keyLightRef.current;
+      if (!renderer) return;
+      renderer.setPixelRatio(
+        settings.lowSpecMode ? 1 : Math.min(window.devicePixelRatio, 1.5)
+      );
+      renderer.shadowMap.enabled = !settings.lowSpecMode;
+      if (keyLight) {
+        keyLight.castShadow = !settings.lowSpecMode;
+      }
+      if (currentModelRef.current) {
+        const enableShadow = !settings.lowSpecMode;
+        currentModelRef.current.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh) {
+            const mesh = child as THREE.Mesh;
+            mesh.castShadow = enableShadow;
+            mesh.receiveShadow = enableShadow;
+          }
+        });
+      }
+    }, [settings.lowSpecMode]);
+
+    // Sync bone & floor visibility
     useEffect(() => {
       if (skeletonHelperRef.current) {
         skeletonHelperRef.current.visible = settings.showBones;
@@ -482,24 +582,30 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       if (floorGroupRef.current) {
         floorGroupRef.current.visible = settings.showFloor;
       }
-      if (currentModelRef.current) {
-        currentModelRef.current.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh) {
-            const mesh = child as THREE.Mesh;
-            const mats = Array.isArray(mesh.material)
-              ? mesh.material
-              : [mesh.material];
-            mats.forEach((m) => {
-              if (m) {
-                m.transparent = settings.meshOpacity < 0.99;
-                m.opacity = settings.meshOpacity;
+    }, [settings.showBones, settings.showFloor]);
+
+    // Sync mesh opacity without triggering redundant shader recompiles
+    useEffect(() => {
+      if (!currentModelRef.current) return;
+      const wantTransparent = settings.meshOpacity < 0.99;
+      currentModelRef.current.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          const mesh = child as THREE.Mesh;
+          const mats = Array.isArray(mesh.material)
+            ? mesh.material
+            : [mesh.material];
+          mats.forEach((m) => {
+            if (m) {
+              if (m.transparent !== wantTransparent) {
+                m.transparent = wantTransparent;
                 m.needsUpdate = true;
               }
-            });
-          }
-        });
-      }
-    }, [settings.showBones, settings.showFloor, settings.meshOpacity]);
+              m.opacity = settings.meshOpacity;
+            }
+          });
+        }
+      });
+    }, [settings.meshOpacity]);
 
     return (
       <div
