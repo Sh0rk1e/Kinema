@@ -242,6 +242,30 @@ export function collectSkeletonObjects(root: THREE.Object3D): Map<string, THREE.
 }
 
 /**
+ * Exact mapping for the built-in me2.glb Blender rig (default Bone / Bone.001..017 names).
+ * Character faces +Z (Left = +X, Right = -X).
+ */
+export const ME2_BONE_MAPPING: BoneMapping = {
+  hips: 'Bone',
+  spine: 'Bone.001',
+  chest: 'Bone.002',
+  neck: 'Bone.004',
+  head: 'Bone.005',
+  leftUpperArm: 'Bone.007',
+  leftLowerArm: 'Bone.008',
+  leftHand: 'Bone.008_end',
+  rightUpperArm: 'Bone.010',
+  rightLowerArm: 'Bone.011',
+  rightHand: 'Bone.011_end',
+  leftUpperLeg: 'Bone.013',
+  leftLowerLeg: 'Bone.014',
+  leftFoot: 'Bone.014_end',
+  rightUpperLeg: 'Bone.016',
+  rightLowerLeg: 'Bone.017',
+  rightFoot: 'Bone.017_end',
+};
+
+/**
  * Attempts to automatically map humanoid bone keys to the model's actual bone names.
  */
 export function autoMapBones(availableBoneNames: string[]): BoneMapping {
@@ -270,6 +294,17 @@ export function autoMapBones(availableBoneNames: string[]): BoneMapping {
       (n) => !used.has(n) && /spine/i.test(n)
     );
     if (extraSpine) mapping.chest = extraSpine;
+  }
+
+  // Detect default Blender Bone..Bone.017 rig signature (me2.glb)
+  if (Object.keys(mapping).length === 0) {
+    const nameSet = new Set(availableBoneNames);
+    const allMe2Present = Object.values(ME2_BONE_MAPPING).every(
+      (bn) => bn && nameSet.has(bn)
+    );
+    if (allMe2Present) {
+      return { ...ME2_BONE_MAPPING };
+    }
   }
 
   return mapping;
