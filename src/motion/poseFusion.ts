@@ -1,4 +1,4 @@
-import { PoseFrame, PoseLandmark } from './types';
+import { MP, PoseFrame, PoseLandmark } from './types';
 
 export interface CameraSlotConfig {
   id: string;
@@ -6,7 +6,9 @@ export interface CameraSlotConfig {
   sourceType?: 'device' | 'stream';
   deviceId: string;
   streamUrl?: string;
-  /** Horizontal camera angle in degrees around subject: 0 = front, +90 = right, -90 = left, 180 = back */
+  /** Automatically detect this camera's angle relative to the primary camera using torso orientation. */
+  autoAngle?: boolean;
+  /** Manual horizontal camera angle in degrees (used only when autoAngle is false). */
   angleDeg: number;
   enabled: boolean;
 }
@@ -15,6 +17,63 @@ export interface CameraPoseSample {
   frame: PoseFrame;
   angleDeg: number;
   weight?: number;
+}
+
+/**
+ * Estimates the subject's torso yaw angle (radians) in a camera's local 3D world space
+ * using the shoulder line (and hip line when visible) projected onto the XZ plane.
+ */
+export function estimateTorsoYawRad(frame: PoseFrame): number | null {
+  const w = frame.worldLandmarks;
+  if (!w || w.length < 25) return null;
+
+  const lSh = w[MP.LEFT_SHOULDER];
+  const rSh = w[MP.RIGHT_SHOULDER];
+  const lHip = w[MP.LEFT_HIP];
+  const rHip = w[MP.RIGHT_HIP];
+
+  const shVis = Math.min(lSh?.visibility ?? 1, rSh?.visibility ?? 1);
+  if (shVis < 0.3) return null;
+
+  let dx = lSh.x - rSh.x;
+  let dz = lSh.z - rSh.z;
+
+  const hipVis = Math.min(lHip?.visibility ?? 0, rHip?.visibility ?? 0);
+  if (hipVis >= 0.35) {
+    dx = dx * 0.65 + (lHip.x - rHip.x) * 0.35;
+    dz = dz * 0.65 + (lHip.z - rHip.z) * 0.35;
+  }
+
+  if (dx * dx + dz * dz < 1e-4) return null;
+  return Math.atan2(dz, dx);
+}
+
+/**
+ * Automatically computes the horizontal angle (degrees, [-180, 180]) of a secondary
+ * camera relative to the primary camera by comparing observed torso/shoulder orientation.
+ */
+export function estimateRelativeCameraAngleDeg(
+  primaryFrame: PoseFrame,
+  secondaryFrame: PoseFrame
+): number | null {
+  const yawPrimary = estimateTorsoYawRad(primaryFrame);
+  const yawSecondary = estimateTorsoYawRad(secondaryFrame);
+  if (yawPrimary === null || yawSecondary === null) return null;
+
+  let diff = yawPrimary - yawSecondary;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return (diff * 180) / Math.PI;
+}
+
+/**
+ * Smoothly blends two angles in degrees along the shortest arc.
+ */
+export function lerpAngleDeg(current: number, target: number, alpha: number): number {
+  let diff = target - current;
+  while (diff > 180) diff -= 360;
+  while (diff < -180) diff += 360;
+  return current + diff * alpha;
 }
 
 /**

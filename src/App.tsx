@@ -59,7 +59,9 @@ import {
 import {
   CameraPoseSample,
   CameraSlotConfig,
+  estimateRelativeCameraAngleDeg,
   fusePoseFrames,
+  lerpAngleDeg,
 } from './motion/poseFusion';
 import type { BodyPoseTracker } from './motion/poseTracker';
 import { computePoseQuality } from './motion/retargeter';
@@ -137,11 +139,15 @@ function ExtraCameraPreview({
   streamUrl,
   sourceType,
   label,
+  slotId,
+  registerCanvas,
 }: {
   stream: MediaStream | undefined;
   streamUrl?: string;
   sourceType: 'device' | 'stream';
   label: string;
+  slotId: string;
+  registerCanvas: (id: string, canvas: HTMLCanvasElement | null) => void;
 }) {
   const previewVideoRef = useRef<HTMLVideoElement>(null);
 
@@ -186,6 +192,18 @@ function ExtraCameraPreview({
           style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
         />
       )}
+      <canvas
+        ref={(el) => registerCanvas(slotId, el)}
+        width={240}
+        height={180}
+        style={{
+          position: 'absolute',
+          inset: 0,
+          width: '100%',
+          height: '100%',
+          pointerEvents: 'none',
+        }}
+      />
     </div>
   );
 }
@@ -228,7 +246,10 @@ export default function App() {
   const [primaryCamAngle, setPrimaryCamAngle] = useState(0);
   const [extraCameras, setExtraCameras] = useState<CameraSlotConfig[]>([]);
   const [extraCamStatus, setExtraCamStatus] = useState<
-    Record<string, { status: 'idle' | 'loading' | 'live' | 'error'; joints: number }>
+    Record<
+      string,
+      { status: 'idle' | 'loading' | 'live' | 'error'; joints: number; detectedAngle?: number }
+    >
   >({});
   const [hiddenExtraPreviews, setHiddenExtraPreviews] = useState<Record<string, boolean>>({});
 
@@ -257,6 +278,9 @@ export default function App() {
   const extraImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const extraTrackersRef = useRef<Map<string, BodyPoseTracker>>(new Map());
   const extraLatestPosesRef = useRef<Map<string, PoseFrame>>(new Map());
+  const extraAutoAnglesRef = useRef<Map<string, number>>(new Map());
+  const extraCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const extraCtxsRef = useRef<Map<string, CanvasRenderingContext2D>>(new Map());
   const primaryCamAngleRef = useRef(primaryCamAngle);
   primaryCamAngleRef.current = primaryCamAngle;
   const extraCamerasRef = useRef(extraCameras);
@@ -320,6 +344,20 @@ export default function App() {
       extraTrackersRef.current.delete(id);
     }
     extraLatestPosesRef.current.delete(id);
+    extraAutoAnglesRef.current.delete(id);
+    extraCanvasesRef.current.delete(id);
+    extraCtxsRef.current.delete(id);
+  }, []);
+
+  const registerExtraCanvas = useCallback((id: string, canvas: HTMLCanvasElement | null) => {
+    if (canvas) {
+      extraCanvasesRef.current.set(id, canvas);
+      const ctx = canvas.getContext('2d');
+      if (ctx) extraCtxsRef.current.set(id, ctx);
+    } else {
+      extraCanvasesRef.current.delete(id);
+      extraCtxsRef.current.delete(id);
+    }
   }, []);
 
   const stopAllExtraCameras = useCallback(() => {
@@ -436,6 +474,7 @@ export default function App() {
       sourceType,
       deviceId: candidate?.deviceId ?? '',
       streamUrl: '',
+      autoAngle: true,
       angleDeg: defaultAngle,
       enabled: true,
     };
@@ -707,7 +746,34 @@ export default function App() {
           }
           const latest = extraLatestPosesRef.current.get(slot.id);
           if (latest) {
-            samples.push({ frame: latest, angleDeg: slot.angleDeg });
+            // Auto-align secondary camera angle relative to primary using torso/shoulders
+            let effectiveAngle = slot.angleDeg;
+            if (slot.autoAngle !== false && frame) {
+              const est = estimateRelativeCameraAngleDeg(frame, latest);
+              if (est !== null) {
+                const prev = extraAutoAnglesRef.current.get(slot.id);
+                const smoothed = prev === undefined ? est : lerpAngleDeg(prev, est, 0.08);
+                extraAutoAnglesRef.current.set(slot.id, smoothed);
+                effectiveAngle = smoothed;
+              } else {
+                effectiveAngle = extraAutoAnglesRef.current.get(slot.id) ?? slot.angleDeg;
+              }
+            }
+            samples.push({ frame: latest, angleDeg: effectiveAngle });
+          }
+
+          // Draw live 2D tracked skeleton right on top of this secondary camera's preview
+          const extraCanvas = extraCanvasesRef.current.get(slot.id);
+          const extraCtx = extraCtxsRef.current.get(slot.id);
+          if (extraCanvas && extraCtx) {
+            drawPoseOverlay2D(
+              extraCtx,
+              latest ?? null,
+              extraCanvas.width,
+              extraCanvas.height,
+              false,
+              s.confidenceThreshold
+            );
           }
         }
         if (samples.length > 0) {
@@ -779,7 +845,12 @@ export default function App() {
               const latest = extraLatestPosesRef.current.get(slot.id);
               if (latest && next[slot.id]?.status === 'live') {
                 const qExtra = computePoseQuality(latest.worldLandmarks, s.confidenceThreshold);
-                next[slot.id] = { status: 'live', joints: qExtra.visibleCount };
+                const detectedAngle = extraAutoAnglesRef.current.get(slot.id);
+                next[slot.id] = {
+                  status: 'live',
+                  joints: qExtra.visibleCount,
+                  detectedAngle: detectedAngle !== undefined ? Math.round(detectedAngle) : undefined,
+                };
               }
             }
             return next;
@@ -2002,8 +2073,9 @@ export default function App() {
                       </span>
                     </div>
                     <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.4 }}>
-                      Add a second camera (USB, laptop, or phone virtual cam) and set its angle
-                      around you. Joints are combined by visibility² so hidden limbs stay tracked.
+                      Just place a second camera anywhere around you and connect — Kinema
+                      automatically detects its angle from your shoulders and fuses joints by
+                      visibility².
                     </p>
                     <div className="slider-row">
                       <div className="slider-header">
@@ -2087,6 +2159,8 @@ export default function App() {
                               streamUrl={slot.streamUrl}
                               sourceType={slot.sourceType ?? 'device'}
                               label={slot.label}
+                              slotId={slot.id}
+                              registerCanvas={registerExtraCanvas}
                             />
                           )}
                           <div style={{ display: 'flex', gap: 4 }}>
@@ -2180,50 +2254,76 @@ export default function App() {
                               ))}
                             </select>
                           )}
-                          <div className="slider-row">
-                            <div className="slider-header">
-                              <span>Angle around subject</span>
-                              <span className="slider-val">{slot.angleDeg}°</span>
-                            </div>
-                            <input
-                              type="range"
-                              min={-180}
-                              max={180}
-                              step={5}
-                              value={slot.angleDeg}
-                              onChange={(e) => {
-                                const angle = Number(e.target.value);
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                            <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                              {slot.autoAngle !== false
+                                ? `Auto angle: ${st?.detectedAngle !== undefined ? `${st.detectedAngle}°` : 'calibrating…'}`
+                                : `Manual angle: ${slot.angleDeg}°`}
+                            </span>
+                            <button
+                              className={`btn ${slot.autoAngle !== false ? 'btn-accent' : ''}`}
+                              style={{ fontSize: 9.5, padding: '2px 7px' }}
+                              onClick={() => {
                                 setExtraCameras((prev) =>
                                   prev.map((c) =>
-                                    c.id === slot.id ? { ...c, angleDeg: angle } : c
+                                    c.id === slot.id
+                                      ? { ...c, autoAngle: c.autoAngle === false }
+                                      : c
                                   )
                                 );
                               }}
-                            />
+                            >
+                              {slot.autoAngle !== false ? 'Auto ON' : 'Manual'}
+                            </button>
                           </div>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            {([
-                              { label: 'Left -90°', angle: -90 },
-                              { label: 'Front 0°', angle: 0 },
-                              { label: 'Right +90°', angle: 90 },
-                              { label: 'Back 180°', angle: 180 },
-                            ] as const).map((preset) => (
-                              <button
-                                key={preset.label}
-                                className={`btn ${slot.angleDeg === preset.angle ? 'btn-accent' : ''}`}
-                                style={{ flex: 1, fontSize: 9.5, padding: '3px 4px' }}
-                                onClick={() => {
-                                  setExtraCameras((prev) =>
-                                    prev.map((c) =>
-                                      c.id === slot.id ? { ...c, angleDeg: preset.angle } : c
-                                    )
-                                  );
-                                }}
-                              >
-                                {preset.label}
-                              </button>
-                            ))}
-                          </div>
+                          {slot.autoAngle === false && (
+                            <>
+                              <div className="slider-row">
+                                <div className="slider-header">
+                                  <span>Angle around subject</span>
+                                  <span className="slider-val">{slot.angleDeg}°</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={-180}
+                                  max={180}
+                                  step={5}
+                                  value={slot.angleDeg}
+                                  onChange={(e) => {
+                                    const angle = Number(e.target.value);
+                                    setExtraCameras((prev) =>
+                                      prev.map((c) =>
+                                        c.id === slot.id ? { ...c, angleDeg: angle } : c
+                                      )
+                                    );
+                                  }}
+                                />
+                              </div>
+                              <div style={{ display: 'flex', gap: 4 }}>
+                                {([
+                                  { label: 'Left -90°', angle: -90 },
+                                  { label: 'Front 0°', angle: 0 },
+                                  { label: 'Right +90°', angle: 90 },
+                                  { label: 'Back 180°', angle: 180 },
+                                ] as const).map((preset) => (
+                                  <button
+                                    key={preset.label}
+                                    className={`btn ${slot.angleDeg === preset.angle ? 'btn-accent' : ''}`}
+                                    style={{ flex: 1, fontSize: 9.5, padding: '3px 4px' }}
+                                    onClick={() => {
+                                      setExtraCameras((prev) =>
+                                        prev.map((c) =>
+                                          c.id === slot.id ? { ...c, angleDeg: preset.angle } : c
+                                        )
+                                      );
+                                    }}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </>
+                          )}
                         </div>
                       );
                     })}
