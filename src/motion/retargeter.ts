@@ -275,7 +275,8 @@ export class MotionRetargeter {
           }
           // Derive real 3D room travel from 2D image anchor position + log depth ratio
           const rawX = (m.centerX - this.baseCenterX) * (mirror ? -1 : 1) * 5.2;
-          const rawY = -(m.centerY - this.baseCenterY) * 2.8;
+          // Keep avatar grounded on the floor in upper-body (shoulders-only) shots
+          const rawY = m.isShoulderOnly ? 0 : -(m.centerY - this.baseCenterY) * 2.8;
           this.filteredBodyScale = THREE.MathUtils.lerp(this.filteredBodyScale, m.bodyScale, 0.12);
           const scaleRatio = this.filteredBodyScale / Math.max(this.baseBodyScale, 0.05);
           // Log scale makes walking toward and away from camera feel symmetrical
@@ -403,7 +404,7 @@ export class MotionRetargeter {
       if (!armVisOk(fromIdx, toIdx)) return;
       pt(fromIdx, _vA);
       pt(toIdx, _vB);
-      alignDirection(key, _vA, _vB, slerpFactor, settings.armDepthScale ?? 1.35);
+      alignDirection(key, _vA, _vB, slerpFactor, settings.armDepthScale ?? 1.0);
     };
 
     const hasTorsoLandmarks = visOk(L_HIP, R_HIP, L_SHOULDER, R_SHOULDER);

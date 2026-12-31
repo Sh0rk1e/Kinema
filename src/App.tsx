@@ -58,7 +58,7 @@ const DEFAULT_SETTINGS: RetargetSettings = {
   smoothing: 0.58,
   confidenceThreshold: 0.45,
   motionScale: 1.0,
-  armDepthScale: 1.35,
+  armDepthScale: 1.0,
   hipOffsetY: 0,
   showBones: false,
   showLandmarks3D: true,
