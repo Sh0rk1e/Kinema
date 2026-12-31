@@ -394,3 +394,46 @@ export function captureRestPose(
 
   return restData;
 }
+
+const MAPPING_STORAGE_PREFIX = 'kinema:bone-map:';
+
+function mappingKeyForModel(modelName: string, boneNames: string[]): string {
+  const sig = `${modelName}:${boneNames.length}:${boneNames.slice(0, 6).join(',')}`;
+  return `${MAPPING_STORAGE_PREFIX}${sig}`;
+}
+
+export function loadSavedBoneMapping(
+  modelName: string,
+  boneNames: string[]
+): BoneMapping | null {
+  try {
+    const raw = localStorage.getItem(mappingKeyForModel(modelName, boneNames));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BoneMapping;
+    const validNames = new Set(boneNames);
+    const cleaned: BoneMapping = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && validNames.has(v)) {
+        cleaned[k as RigBoneKey] = v;
+      }
+    }
+    return Object.keys(cleaned).length > 0 ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBoneMapping(
+  modelName: string,
+  boneNames: string[],
+  mapping: BoneMapping
+): void {
+  try {
+    localStorage.setItem(
+      mappingKeyForModel(modelName, boneNames),
+      JSON.stringify(mapping)
+    );
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}

@@ -23,8 +23,13 @@ import {
   Video,
   AlertCircle,
   Bone,
+  Circle,
+  Download,
+  FileJson,
+  Square,
 } from 'lucide-react';
 import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
+import { ViewportHUD } from './components/ViewportHUD';
 import {
   BoneMapping,
   DemoMotionId,
@@ -40,6 +45,13 @@ import {
   TrackingStats,
 } from './motion/types';
 import { DEMO_MOTION_PRESETS, generateDemoPoseFrame } from './motion/demoMotions';
+import { loadSavedBoneMapping, saveBoneMapping } from './motion/boneMapper';
+import {
+  MotionRecorder,
+  RecordedFrame,
+  exportRecordingBVH,
+  exportRecordingJSON,
+} from './motion/recorder';
 import type { BodyPoseTracker } from './motion/poseTracker';
 import { computePoseQuality } from './motion/retargeter';
 import { drawPoseOverlay2D } from './scene/skeletonOverlay';
@@ -117,10 +129,15 @@ export default function App() {
   const [demoMotion, setDemoMotion] = useState<DemoMotionId>('wave');
   const [demoSpeed, setDemoSpeed] = useState(1.0);
   const [isPlaying, setIsPlaying] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(
+    () => typeof window === 'undefined' || window.innerWidth > 820
+  );
   const [activeTab, setActiveTab] = useState<InspectorTab>('model');
   const [pipMinimized, setPipMinimized] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordedFrames, setRecordedFrames] = useState<RecordedFrame[]>([]);
+  const [recordingInfo, setRecordingInfo] = useState({ count: 0, duration: 0 });
 
   const [modelName, setModelName] = useState('Cyber Mannequin');
   const [boneNames, setBoneNames] = useState<string[]>([]);
@@ -163,6 +180,8 @@ export default function App() {
   const cameraRequestRef = useRef(0);
   const modelInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
+  const mappingInputRef = useRef<HTMLInputElement>(null);
+  const recorderRef = useRef(new MotionRecorder());
 
   const sourceModeRef = useRef(sourceMode);
   sourceModeRef.current = sourceMode;
@@ -414,6 +433,11 @@ export default function App() {
         }
       }
 
+      // Push active frame into recorder if recording
+      if (frame && recorderRef.current.isRecording()) {
+        recorderRef.current.push(frame, now);
+      }
+
       // Draw 2D skeleton overlay on the PiP canvas (using cached 2D context)
       const canvas = pipCanvasRef.current;
       if (canvas) {
@@ -456,6 +480,12 @@ export default function App() {
           modelStatus: mode === 'demo' ? 'ready' : prev.modelStatus,
         }));
         setRootPosHUD({ ...rootPosRef.current });
+        if (recorderRef.current.isRecording()) {
+          setRecordingInfo({
+            count: recorderRef.current.getFrameCount(),
+            duration: recorderRef.current.getDurationSec(),
+          });
+        }
       }
     };
 
@@ -528,6 +558,61 @@ export default function App() {
     };
   }, [videoUrl]);
 
+  // Global keyboard shortcuts (Space = play/pause, C = calibrate, R = reset, I = inspector)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (sourceModeRef.current === 'demo') {
+          setIsPlaying((p) => !p);
+        } else if (sourceModeRef.current === 'video' && videoRef.current) {
+          if (videoRef.current.paused) {
+            videoRef.current.play().catch(() => {});
+            setIsPlaying(true);
+          } else {
+            videoRef.current.pause();
+            setIsPlaying(false);
+          }
+        }
+      } else if (e.key === 'c' || e.key === 'C') {
+        viewportRef.current?.calibrate();
+      } else if (e.key === 'r' || e.key === 'R') {
+        viewportRef.current?.resetPose();
+      } else if (e.key === 'i' || e.key === 'I') {
+        setInspectorOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const toggleRecording = () => {
+    if (recorderRef.current.isRecording()) {
+      const frames = recorderRef.current.stop();
+      setIsRecording(false);
+      setRecordedFrames(frames);
+      setRecordingInfo({
+        count: frames.length,
+        duration: frames.length > 0 ? frames[frames.length - 1].t : 0,
+      });
+    } else {
+      setRecordedFrames([]);
+      setRecordingInfo({ count: 0, duration: 0 });
+      recorderRef.current.start();
+      setIsRecording(true);
+    }
+  };
+
   const handleBoneRemap = (key: HumanoidBoneKey | FingerBoneKey, boneName: string) => {
     const next: BoneMapping = { ...boneMapping };
     if (!boneName) {
@@ -536,7 +621,39 @@ export default function App() {
       next[key] = boneName;
     }
     setBoneMapping(next);
+    saveBoneMapping(modelName, boneNames, next);
     viewportRef.current?.applyBoneMapping(next);
+  };
+
+  const handleExportMappingJSON = () => {
+    const blob = new Blob([JSON.stringify(boneMapping, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${modelName.toLowerCase().replace(/\s+/g, '-')}-bone-map.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportMappingJSON = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as BoneMapping;
+      const valid = new Set(boneNames);
+      const cleaned: BoneMapping = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && valid.has(v)) cleaned[k as keyof BoneMapping] = v;
+      }
+      setBoneMapping(cleaned);
+      saveBoneMapping(modelName, boneNames, cleaned);
+      viewportRef.current?.applyBoneMapping(cleaned);
+    } catch {
+      setErrorBanner('Could not import bone mapping JSON file.');
+    }
   };
 
   const mappedCount = ALL_RIG_BONE_KEYS.filter((k) => Boolean(boneMapping[k])).length;
@@ -614,6 +731,17 @@ export default function App() {
           e.target.value = '';
         }}
       />
+      <input
+        ref={mappingInputRef}
+        type="file"
+        accept=".json,application/json"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) handleImportMappingJSON(f);
+          e.target.value = '';
+        }}
+      />
 
       {/* TOP BAR */}
       <header className="topbar">
@@ -657,6 +785,24 @@ export default function App() {
         </nav>
 
         <div className="topbar-actions">
+          <button
+            className={`btn ${isRecording ? 'btn-record-active' : ''}`}
+            onClick={toggleRecording}
+            title={isRecording ? 'Stop recording motion' : 'Record motion take'}
+          >
+            {isRecording ? (
+              <>
+                <span className="btn-record-dot" />
+                <Square size={11} />
+                {recordingInfo.duration.toFixed(1)}s
+              </>
+            ) : (
+              <>
+                <Circle size={11} />
+                Record
+              </>
+            )}
+          </button>
           <button className="btn" onClick={() => modelInputRef.current?.click()}>
             <Upload size={13} />
             Load 3D Model
@@ -699,46 +845,25 @@ export default function App() {
             latestPoseRef={latestPoseRef}
             rootPosRef={rootPosRef}
             onModelLoaded={({ name, boneNames: names, mapping }) => {
+              const saved = loadSavedBoneMapping(name, names);
+              const resolved = saved ?? mapping;
               setModelName(name);
               setBoneNames(names);
-              setBoneMapping(mapping);
+              setBoneMapping(resolved);
+              if (saved) {
+                viewportRef.current?.applyBoneMapping(saved);
+              }
             }}
             onError={(msg) => setErrorBanner(msg)}
           />
 
-          {/* Top-left floating viewport telemetry */}
-          <div className="viewport-hud">
-            <div className="hud-pill">
-              <span>Model</span>
-              <strong>{modelName}</strong>
-              <span className="hud-mono">
-                {mappedCount}/{ALL_RIG_BONE_KEYS.length} bones
-              </span>
-            </div>
-            <div className="hud-pill">
-              <span>Tracking</span>
-              <span className="hud-mono">
-                {stats.visibleJoints}/33 joints
-              </span>
-              <span>·</span>
-              <span className="hud-mono">
-                {Math.round(stats.confidence * 100)}% conf
-              </span>
-            </div>
-            <div className="hud-pill">
-              <span>Face / Hands</span>
-              <span className="hud-mono">
-                {stats.faceVisible ? 'eyes' : '—'} · {stats.handsDetected ?? 0} hands · {stats.fingersTracked ?? 0} fingers
-              </span>
-              {stats.predicted && <span className="hud-mono">· predicted</span>}
-            </div>
-            <div className="hud-pill">
-              <span>Position</span>
-              <span className="hud-mono">
-                X {rootPosHUD.x.toFixed(2)} · Y {rootPosHUD.y.toFixed(2)} · Z {rootPosHUD.z.toFixed(2)}m
-              </span>
-            </div>
-          </div>
+          {/* Isolated floating viewport telemetry HUD */}
+          <ViewportHUD
+            modelName={modelName}
+            mappedCount={mappedCount}
+            stats={stats}
+            rootPos={rootPosHUD}
+          />
 
           {/* Error toast */}
           {errorBanner && (
@@ -790,6 +915,7 @@ export default function App() {
             </div>
             <div className="pip-stage">
               {sourceMode === 'demo' && <div className="pip-demo-grid" />}
+              {sourceMode !== 'demo' && <div className="pip-framing-guide" aria-hidden="true" />}
               <video
                 ref={videoRef}
                 className={`pip-video ${
@@ -1263,8 +1389,26 @@ export default function App() {
                 </div>
                 <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.4 }}>
                   Bones are auto-detected for Mixamo, VRM, Rigify, and built-in rigs.
-                  Remap any joint manually below.
+                  Manual edits auto-save in this browser.
                 </p>
+                <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                  <button
+                    className="btn"
+                    style={{ flex: 1, fontSize: 11, padding: '5px 8px' }}
+                    onClick={handleExportMappingJSON}
+                  >
+                    <Download size={12} />
+                    Export JSON
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ flex: 1, fontSize: 11, padding: '5px 8px' }}
+                    onClick={() => mappingInputRef.current?.click()}
+                  >
+                    <FileJson size={12} />
+                    Import JSON
+                  </button>
+                </div>
                 <div style={{ marginTop: 4 }}>
                   {HUMANOID_BONE_KEYS.map((key) => {
                     const current = boneMapping[key] || '';
@@ -1549,12 +1693,56 @@ export default function App() {
                 )}
 
                 <div className="panel-section">
+                  <div className="section-label">
+                    <span>Recording & Export</span>
+                    <span className="hud-mono">
+                      {isRecording
+                        ? `REC ${recordingInfo.count}f`
+                        : recordedFrames.length > 0
+                        ? `${recordedFrames.length}f · ${recordingInfo.duration.toFixed(1)}s`
+                        : 'Idle'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      className={`btn ${isRecording ? 'btn-record-active' : 'btn-accent'}`}
+                      style={{ flex: 1 }}
+                      onClick={toggleRecording}
+                    >
+                      {isRecording ? <Square size={12} /> : <Circle size={12} />}
+                      {isRecording ? 'Stop Recording' : 'Start Recording'}
+                    </button>
+                  </div>
+                  {recordedFrames.length > 0 && !isRecording && (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        className="btn"
+                        style={{ flex: 1 }}
+                        onClick={() => exportRecordingBVH(recordedFrames)}
+                      >
+                        <Download size={12} />
+                        Export .BVH
+                      </button>
+                      <button
+                        className="btn"
+                        style={{ flex: 1 }}
+                        onClick={() => exportRecordingJSON(recordedFrames, modelName)}
+                      >
+                        <FileJson size={12} />
+                        Export .JSON
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="panel-section">
                   <div className="section-label">Quick Tips</div>
                   <div className="hud-pill" style={{ width: '100%', lineHeight: 1.45 }}>
                     <ChevronRight size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
                     <span>
-                      All AI tracking runs 100% locally in your browser using MediaPipe
-                      Tasks Vision — no video leaves your device.
+                      Keys: <strong>Space</strong> play/pause · <strong>C</strong> calibrate ·{' '}
+                      <strong>R</strong> reset · <strong>I</strong> inspector. All tracking runs
+                      locally in your browser.
                     </span>
                   </div>
                 </div>

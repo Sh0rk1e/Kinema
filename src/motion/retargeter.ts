@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { OneEuroFilterVec3 } from './oneEuroFilter';
 import {
   BoneRestData,
   HAND,
@@ -123,6 +124,7 @@ export class MotionRetargeter {
   // Smoothed world-space root transform (applied to model container)
   public readonly currentRootPosition = new THREE.Vector3(0, 0, 0);
   public currentRootYaw = 0;
+  private readonly rootFilter = new OneEuroFilterVec3();
 
   private getImageMetrics(frame: PoseFrame): {
     centerX: number;
@@ -221,6 +223,7 @@ export class MotionRetargeter {
     this.filteredBodyScale = 0.24;
     this.currentRootPosition.set(0, 0, 0);
     this.currentRootYaw = 0;
+    this.rootFilter.reset();
   }
 
   /**
@@ -294,10 +297,19 @@ export class MotionRetargeter {
     }
 
     const posAlpha = THREE.MathUtils.clamp(alpha * 0.85, 0.08, 0.6);
-    this.currentRootPosition.lerp(
-      _vA.set(targetWorldX, targetWorldY, targetWorldZ),
-      posAlpha
+    // Adaptive 1-Euro filtering for root position: rock-steady when still, snappy when moving
+    const nowSec = (frame.timestamp || performance.now()) / 1000;
+    const minCutoff = THREE.MathUtils.lerp(4.0, 0.6, settings.smoothing);
+    const beta = THREE.MathUtils.lerp(0.18, 0.02, settings.smoothing);
+    const [fx, fy, fz] = this.rootFilter.filter(
+      targetWorldX,
+      targetWorldY,
+      targetWorldZ,
+      nowSec,
+      minCutoff,
+      beta
     );
+    this.currentRootPosition.set(fx, fy, fz);
 
     // Smooth shortest-angle yaw interpolation
     let yawDiff = targetYaw - this.currentRootYaw;

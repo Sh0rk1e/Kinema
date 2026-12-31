@@ -423,6 +423,28 @@ body,
   background-size: 20px 20px;
 }
 
+.pip-framing-guide {
+  position: absolute;
+  inset: 8% 18%;
+  border: 1px dashed rgba(34, 211, 238, 0.28);
+  border-radius: 999px 999px 14px 14px;
+  pointer-events: none;
+}
+
+.btn-record-active {
+  background: rgba(244, 63, 94, 0.22);
+  border-color: rgba(244, 63, 94, 0.65);
+  color: #ffe4e6;
+}
+
+.btn-record-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--rose);
+  animation: pulse 1s ease-in-out infinite;
+}
+
 /* Floating bottom-center quick playback bar for Demo/Video */
 .playback-dock {
   position: absolute;

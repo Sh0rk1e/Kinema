@@ -472,6 +472,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         if (skeleton3DRef.current) {
           skeleton3DRef.current.group.visible = s.showLandmarks3D;
           if (s.showLandmarks3D) {
+            const cur = retargeterRef.current.currentRootPosition;
+            // Keep raw 3D skeleton overlay beside the character as it moves in space
+            skeleton3DRef.current.group.position.set(cur.x - 1.35, 0.96 + Math.max(0, cur.y), cur.z);
             skeleton3DRef.current.update(pose, s.mirror, s.confidenceThreshold);
           }
         }
