@@ -242,27 +242,27 @@ export function collectSkeletonObjects(root: THREE.Object3D): Map<string, THREE.
 }
 
 /**
- * Exact mapping for the built-in me2.glb Blender rig (default Bone / Bone.001..017 names).
- * Character faces +Z (Left = +X, Right = -X).
+ * Exact mapping for the built-in me2.glb Blender rig (Three.js GLTFLoader strips dots:
+ * `Bone.001` becomes `Bone001`). Character faces +Z (Left = +X, Right = -X).
  */
 export const ME2_BONE_MAPPING: BoneMapping = {
   hips: 'Bone',
-  spine: 'Bone.001',
-  chest: 'Bone.002',
-  neck: 'Bone.004',
-  head: 'Bone.005',
-  leftUpperArm: 'Bone.007',
-  leftLowerArm: 'Bone.008',
-  leftHand: 'Bone.008_end',
-  rightUpperArm: 'Bone.010',
-  rightLowerArm: 'Bone.011',
-  rightHand: 'Bone.011_end',
-  leftUpperLeg: 'Bone.013',
-  leftLowerLeg: 'Bone.014',
-  leftFoot: 'Bone.014_end',
-  rightUpperLeg: 'Bone.016',
-  rightLowerLeg: 'Bone.017',
-  rightFoot: 'Bone.017_end',
+  spine: 'Bone001',
+  chest: 'Bone002',
+  neck: 'Bone004',
+  head: 'Bone005',
+  leftUpperArm: 'Bone007',
+  leftLowerArm: 'Bone008',
+  leftHand: 'Bone008_end',
+  rightUpperArm: 'Bone010',
+  rightLowerArm: 'Bone011',
+  rightHand: 'Bone011_end',
+  leftUpperLeg: 'Bone013',
+  leftLowerLeg: 'Bone014',
+  leftFoot: 'Bone014_end',
+  rightUpperLeg: 'Bone016',
+  rightLowerLeg: 'Bone017',
+  rightFoot: 'Bone017_end',
 };
 
 /**
@@ -296,15 +296,24 @@ export function autoMapBones(availableBoneNames: string[]): BoneMapping {
     if (extraSpine) mapping.chest = extraSpine;
   }
 
-  // Detect default Blender Bone..Bone.017 rig signature (me2.glb)
+  // Detect default Blender Bone..Bone017 (or dotted Bone.001..Bone.017) rig signature (me2.glb)
   if (Object.keys(mapping).length === 0) {
     const nameSet = new Set(availableBoneNames);
-    const allMe2Present = Object.values(ME2_BONE_MAPPING).every(
-      (bn) => bn && nameSet.has(bn)
-    );
-    if (allMe2Present) {
-      return { ...ME2_BONE_MAPPING };
+    const resolved: BoneMapping = {};
+    let allPresent = true;
+    for (const [k, bn] of Object.entries(ME2_BONE_MAPPING)) {
+      if (!bn) continue;
+      const dotted = bn.replace(/^Bone(\d+)/, 'Bone.$1');
+      if (nameSet.has(bn)) {
+        resolved[k as RigBoneKey] = bn;
+      } else if (nameSet.has(dotted)) {
+        resolved[k as RigBoneKey] = dotted;
+      } else {
+        allPresent = false;
+        break;
+      }
     }
+    if (allPresent) return resolved;
   }
 
   return mapping;
