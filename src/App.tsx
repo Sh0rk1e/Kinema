@@ -25,6 +25,8 @@ import {
   Bone,
   Circle,
   Download,
+  Eye,
+  EyeOff,
   FileJson,
   Plus,
   Square,
@@ -130,6 +132,64 @@ function ToggleRow({
   );
 }
 
+function ExtraCameraPreview({
+  stream,
+  streamUrl,
+  sourceType,
+  label,
+}: {
+  stream: MediaStream | undefined;
+  streamUrl?: string;
+  sourceType: 'device' | 'stream';
+  label: string;
+}) {
+  const previewVideoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    const el = previewVideoRef.current;
+    if (!el || sourceType !== 'device') return;
+    if (stream && el.srcObject !== stream) {
+      el.srcObject = stream;
+      el.play().catch(() => {});
+    } else if (!stream) {
+      el.srcObject = null;
+    }
+  }, [stream, sourceType]);
+
+  return (
+    <div
+      style={{
+        position: 'relative',
+        width: '100%',
+        aspectRatio: '4 / 3',
+        borderRadius: 'var(--radius-sm)',
+        overflow: 'hidden',
+        background: '#06080d',
+        border: '1px solid var(--border-subtle)',
+      }}
+    >
+      {sourceType === 'stream' ? (
+        streamUrl ? (
+          <img
+            src={streamUrl}
+            crossOrigin="anonymous"
+            alt={`${label} preview`}
+            style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+          />
+        ) : null
+      ) : (
+        <video
+          ref={previewVideoRef}
+          playsInline
+          muted
+          autoPlay
+          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+        />
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [settings, setSettings] = useState<RetargetSettings>(DEFAULT_SETTINGS);
   const [sourceMode, setSourceMode] = useState<InputSourceMode>('demo');
@@ -170,6 +230,7 @@ export default function App() {
   const [extraCamStatus, setExtraCamStatus] = useState<
     Record<string, { status: 'idle' | 'loading' | 'live' | 'error'; joints: number }>
   >({});
+  const [hiddenExtraPreviews, setHiddenExtraPreviews] = useState<Record<string, boolean>>({});
 
   const [stats, setStats] = useState<TrackingStats>({
     fps: 0,
@@ -288,6 +349,11 @@ export default function App() {
           stopExtraCamera(slot.id);
           setExtraCamStatus((prev) => ({ ...prev, [slot.id]: { status: 'idle', joints: 0 } }));
           return;
+        }
+        if (window.location.protocol === 'https:' && /^http:\/\//i.test(url)) {
+          setErrorBanner(
+            'Blocked by browser (Mixed Content): an http:// phone stream cannot load on an https:// page. Use a virtual webcam (Iriun / Camo / DroidCam) or run Kinema locally via http://localhost:5173.'
+          );
         }
         stopExtraCamera(slot.id);
         setExtraCamStatus((prev) => ({ ...prev, [slot.id]: { status: 'loading', joints: 0 } }));
@@ -1993,6 +2059,19 @@ export default function App() {
                             <button
                               className="btn btn-icon"
                               style={{ width: 22, height: 22, padding: 0 }}
+                              title={hiddenExtraPreviews[slot.id] ? 'Show preview' : 'Hide preview'}
+                              onClick={() =>
+                                setHiddenExtraPreviews((prev) => ({
+                                  ...prev,
+                                  [slot.id]: !prev[slot.id],
+                                }))
+                              }
+                            >
+                              {hiddenExtraPreviews[slot.id] ? <EyeOff size={11} /> : <Eye size={11} />}
+                            </button>
+                            <button
+                              className="btn btn-icon"
+                              style={{ width: 22, height: 22, padding: 0 }}
                               title="Remove camera"
                               onClick={() => {
                                 stopExtraCamera(slot.id);
@@ -2002,6 +2081,14 @@ export default function App() {
                               <Trash2 size={11} />
                             </button>
                           </div>
+                          {st?.status === 'live' && !hiddenExtraPreviews[slot.id] && (
+                            <ExtraCameraPreview
+                              stream={extraStreamsRef.current.get(slot.id)}
+                              streamUrl={slot.streamUrl}
+                              sourceType={slot.sourceType ?? 'device'}
+                              label={slot.label}
+                            />
+                          )}
                           <div style={{ display: 'flex', gap: 4 }}>
                             <button
                               className={`btn ${(slot.sourceType ?? 'device') === 'device' ? 'btn-accent' : ''}`}
