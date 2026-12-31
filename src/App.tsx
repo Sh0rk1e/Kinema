@@ -26,7 +26,9 @@ import {
   Circle,
   Download,
   FileJson,
+  Plus,
   Square,
+  Trash2,
 } from 'lucide-react';
 import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
 import { ViewportHUD } from './components/ViewportHUD';
@@ -52,6 +54,11 @@ import {
   exportRecordingBVH,
   exportRecordingJSON,
 } from './motion/recorder';
+import {
+  CameraPoseSample,
+  CameraSlotConfig,
+  fusePoseFrames,
+} from './motion/poseFusion';
 import type { BodyPoseTracker } from './motion/poseTracker';
 import { computePoseQuality } from './motion/retargeter';
 import { drawPoseOverlay2D } from './scene/skeletonOverlay';
@@ -157,6 +164,13 @@ export default function App() {
   const [activePhoneStream, setActivePhoneStream] = useState<string>('');
   const [phoneStreamActive, setPhoneStreamActive] = useState(false);
 
+  // Multi-camera fusion state (primary camera angle + optional secondary cameras)
+  const [primaryCamAngle, setPrimaryCamAngle] = useState(0);
+  const [extraCameras, setExtraCameras] = useState<CameraSlotConfig[]>([]);
+  const [extraCamStatus, setExtraCamStatus] = useState<
+    Record<string, { status: 'idle' | 'loading' | 'live' | 'error'; joints: number }>
+  >({});
+
   const [stats, setStats] = useState<TrackingStats>({
     fps: 0,
     confidence: 0,
@@ -177,6 +191,14 @@ export default function App() {
   const trackerRef = useRef<BodyPoseTracker | null>(null);
   const trackerModulePromiseRef = useRef<Promise<typeof import('./motion/poseTracker')> | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const extraStreamsRef = useRef<Map<string, MediaStream>>(new Map());
+  const extraVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const extraTrackersRef = useRef<Map<string, BodyPoseTracker>>(new Map());
+  const extraLatestPosesRef = useRef<Map<string, PoseFrame>>(new Map());
+  const primaryCamAngleRef = useRef(primaryCamAngle);
+  primaryCamAngleRef.current = primaryCamAngle;
+  const extraCamerasRef = useRef(extraCameras);
+  extraCamerasRef.current = extraCameras;
   const cameraRequestRef = useRef(0);
   const modelInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
@@ -213,6 +235,98 @@ export default function App() {
       // Ignore permission/enumeration errors gracefully
     }
   }, []);
+
+  const stopExtraCamera = useCallback((id: string) => {
+    const stream = extraStreamsRef.current.get(id);
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      extraStreamsRef.current.delete(id);
+    }
+    const video = extraVideosRef.current.get(id);
+    if (video) {
+      video.srcObject = null;
+      extraVideosRef.current.delete(id);
+    }
+    const tracker = extraTrackersRef.current.get(id);
+    if (tracker) {
+      tracker.dispose();
+      extraTrackersRef.current.delete(id);
+    }
+    extraLatestPosesRef.current.delete(id);
+  }, []);
+
+  const stopAllExtraCameras = useCallback(() => {
+    const ids = Array.from(extraStreamsRef.current.keys());
+    ids.forEach((id) => stopExtraCamera(id));
+    extraTrackersRef.current.forEach((t) => t.dispose());
+    extraTrackersRef.current.clear();
+    extraLatestPosesRef.current.clear();
+  }, [stopExtraCamera]);
+
+  const startExtraCamera = useCallback(
+    async (slot: CameraSlotConfig) => {
+      if (!slot.enabled || !slot.deviceId) {
+        stopExtraCamera(slot.id);
+        setExtraCamStatus((prev) => ({ ...prev, [slot.id]: { status: 'idle', joints: 0 } }));
+        return;
+      }
+      if (!navigator.mediaDevices?.getUserMedia) return;
+
+      stopExtraCamera(slot.id);
+      setExtraCamStatus((prev) => ({ ...prev, [slot.id]: { status: 'loading', joints: 0 } }));
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            deviceId: { exact: slot.deviceId },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+        const video = document.createElement('video');
+        video.playsInline = true;
+        video.muted = true;
+        video.srcObject = stream;
+        await video.play();
+
+        trackerModulePromiseRef.current ??= import('./motion/poseTracker');
+        const { BodyPoseTracker: Tracker } = await trackerModulePromiseRef.current;
+        const tracker = new Tracker();
+        await tracker.init(settingsRef.current.lowSpecMode);
+
+        extraStreamsRef.current.set(slot.id, stream);
+        extraVideosRef.current.set(slot.id, video);
+        extraTrackersRef.current.set(slot.id, tracker);
+        setExtraCamStatus((prev) => ({ ...prev, [slot.id]: { status: 'live', joints: 0 } }));
+      } catch {
+        stopExtraCamera(slot.id);
+        setExtraCamStatus((prev) => ({ ...prev, [slot.id]: { status: 'error', joints: 0 } }));
+      }
+    },
+    [stopExtraCamera]
+  );
+
+  const addExtraCamera = useCallback(async () => {
+    await refreshVideoDevices();
+    const id = `cam-${Date.now()}`;
+    const usedIds = new Set(extraCamerasRef.current.map((c) => c.deviceId));
+    const defaultAngle = extraCamerasRef.current.length === 0 ? 90 : extraCamerasRef.current.length === 1 ? -90 : 180;
+    const candidate = videoDevices.find(
+      (d) => d.deviceId && d.deviceId !== selectedDeviceId && !usedIds.has(d.deviceId)
+    );
+    const slot: CameraSlotConfig = {
+      id,
+      label: `Cam ${extraCamerasRef.current.length + 2}`,
+      deviceId: candidate?.deviceId ?? '',
+      angleDeg: defaultAngle,
+      enabled: true,
+    };
+    setExtraCameras((prev) => [...prev, slot]);
+    if (slot.deviceId) {
+      await startExtraCamera(slot);
+    }
+  }, [refreshVideoDevices, selectedDeviceId, startExtraCamera, videoDevices]);
 
   const stopWebcamStream = useCallback(() => {
     if (streamRef.current) {
@@ -330,6 +444,7 @@ export default function App() {
 
     if (mode === 'demo') {
       stopWebcamStream();
+      stopAllExtraCameras();
       setPhoneStreamActive(false);
       setStats((prev) => ({ ...prev, modelStatus: 'ready', trackingActive: true }));
     } else if (mode === 'webcam') {
@@ -341,6 +456,7 @@ export default function App() {
       setActiveTab('motion');
     } else if (mode === 'video') {
       stopWebcamStream();
+      stopAllExtraCameras();
       setPhoneStreamActive(false);
       if (videoUrl && videoRef.current) {
         videoRef.current.srcObject = null;
@@ -433,6 +549,47 @@ export default function App() {
         }
       }
 
+      // Fuse pose across primary + any active secondary cameras in webcam/phone mode
+      if ((mode === 'webcam' || mode === 'phone') && extraCamerasRef.current.length > 0) {
+        const samples: CameraPoseSample[] = [];
+        if (frame) {
+          samples.push({ frame, angleDeg: primaryCamAngleRef.current });
+        }
+        const secondaryDetectOpts = {
+          enableFace: false,
+          enableHands: false,
+          maxFps: detectOpts.maxFps,
+          maxInputWidth: s.lowSpecMode ? 320 : 416,
+          preferCpu: s.lowSpecMode,
+        };
+        for (const slot of extraCamerasRef.current) {
+          if (!slot.enabled) continue;
+          const v = extraVideosRef.current.get(slot.id);
+          const t = extraTrackersRef.current.get(slot.id);
+          if (v && t && v.readyState >= 2) {
+            try {
+              const det = t.detect(v, now, secondaryDetectOpts);
+              if (det) {
+                extraLatestPosesRef.current.set(slot.id, det);
+              }
+            } catch {
+              // Skip occasional frame error
+            }
+          }
+          const latest = extraLatestPosesRef.current.get(slot.id);
+          if (latest) {
+            samples.push({ frame: latest, angleDeg: slot.angleDeg });
+          }
+        }
+        if (samples.length > 0) {
+          const fused = fusePoseFrames(samples);
+          if (fused) {
+            frame = fused;
+            latestPoseRef.current = fused;
+          }
+        }
+      }
+
       // Push active frame into recorder if recording
       if (frame && recorderRef.current.isRecording()) {
         recorderRef.current.push(frame, now);
@@ -486,6 +643,19 @@ export default function App() {
             duration: recorderRef.current.getDurationSec(),
           });
         }
+        if (extraCamerasRef.current.length > 0) {
+          setExtraCamStatus((prev) => {
+            const next = { ...prev };
+            for (const slot of extraCamerasRef.current) {
+              const latest = extraLatestPosesRef.current.get(slot.id);
+              if (latest && next[slot.id]?.status === 'live') {
+                const qExtra = computePoseQuality(latest.worldLandmarks, s.confidenceThreshold);
+                next[slot.id] = { status: 'live', joints: qExtra.visibleCount };
+              }
+            }
+            return next;
+          });
+        }
       }
     };
 
@@ -493,10 +663,11 @@ export default function App() {
     return () => {
       cancelAnimationFrame(rafId);
       stopWebcamStream();
+      stopAllExtraCameras();
       trackerRef.current?.dispose();
       trackerRef.current = null;
     };
-  }, [stopWebcamStream]);
+  }, [stopAllExtraCameras, stopWebcamStream]);
 
   // Handle GLB file loading (picker or drag-drop)
   const handleGLBFile = async (file: File) => {
@@ -1689,6 +1860,155 @@ export default function App() {
                         </button>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {(sourceMode === 'webcam' || sourceMode === 'phone') && (
+                  <div className="panel-section">
+                    <div className="section-label">
+                      <span>Multi-Camera Fusion</span>
+                      <span className="hud-mono">
+                        {1 + extraCameras.filter((c) => c.enabled).length} cam
+                        {extraCameras.filter((c) => c.enabled).length > 0 ? 's' : ''}
+                      </span>
+                    </div>
+                    <p style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                      Add a second camera (USB, laptop, or phone virtual cam) and set its angle
+                      around you. Joints are combined by visibility² so hidden limbs stay tracked.
+                    </p>
+                    <div className="slider-row">
+                      <div className="slider-header">
+                        <span>Primary Camera Angle</span>
+                        <span className="slider-val">{primaryCamAngle}°</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-180}
+                        max={180}
+                        step={5}
+                        value={primaryCamAngle}
+                        onChange={(e) => setPrimaryCamAngle(Number(e.target.value))}
+                      />
+                    </div>
+                    {extraCameras.map((slot) => {
+                      const st = extraCamStatus[slot.id];
+                      return (
+                        <div
+                          key={slot.id}
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                            padding: 8,
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'rgba(255,255,255,0.03)',
+                            border: '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span
+                              className={`status-dot ${
+                                st?.status === 'live'
+                                  ? 'live'
+                                  : st?.status === 'loading'
+                                  ? 'loading'
+                                  : st?.status === 'error'
+                                  ? 'error'
+                                  : ''
+                              }`}
+                            />
+                            <strong style={{ fontSize: 11.5, flex: 1 }}>{slot.label}</strong>
+                            <span className="hud-mono" style={{ fontSize: 10 }}>
+                              {st?.status === 'live'
+                                ? `${st.joints}/33`
+                                : st?.status === 'loading'
+                                ? 'loading…'
+                                : st?.status === 'error'
+                                ? 'error'
+                                : 'idle'}
+                            </span>
+                            <button
+                              className="btn btn-icon"
+                              style={{ width: 22, height: 22, padding: 0 }}
+                              title="Remove camera"
+                              onClick={() => {
+                                stopExtraCamera(slot.id);
+                                setExtraCameras((prev) => prev.filter((c) => c.id !== slot.id));
+                              }}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                          <select
+                            className="bone-select"
+                            style={{ fontSize: 11, padding: '5px 6px' }}
+                            value={slot.deviceId}
+                            onChange={(e) => {
+                              const updated = { ...slot, deviceId: e.target.value };
+                              setExtraCameras((prev) =>
+                                prev.map((c) => (c.id === slot.id ? updated : c))
+                              );
+                              startExtraCamera(updated);
+                            }}
+                          >
+                            <option value="">— Select Camera Device —</option>
+                            {videoDevices.map((d, idx) => (
+                              <option key={d.deviceId || idx} value={d.deviceId}>
+                                {d.label || `Camera ${idx + 1}`}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="slider-row">
+                            <div className="slider-header">
+                              <span>Angle around subject</span>
+                              <span className="slider-val">{slot.angleDeg}°</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-180}
+                              max={180}
+                              step={5}
+                              value={slot.angleDeg}
+                              onChange={(e) => {
+                                const angle = Number(e.target.value);
+                                setExtraCameras((prev) =>
+                                  prev.map((c) =>
+                                    c.id === slot.id ? { ...c, angleDeg: angle } : c
+                                  )
+                                );
+                              }}
+                            />
+                          </div>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            {([
+                              { label: 'Left -90°', angle: -90 },
+                              { label: 'Front 0°', angle: 0 },
+                              { label: 'Right +90°', angle: 90 },
+                              { label: 'Back 180°', angle: 180 },
+                            ] as const).map((preset) => (
+                              <button
+                                key={preset.label}
+                                className={`btn ${slot.angleDeg === preset.angle ? 'btn-accent' : ''}`}
+                                style={{ flex: 1, fontSize: 9.5, padding: '3px 4px' }}
+                                onClick={() => {
+                                  setExtraCameras((prev) =>
+                                    prev.map((c) =>
+                                      c.id === slot.id ? { ...c, angleDeg: preset.angle } : c
+                                    )
+                                  );
+                                }}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <button className="btn" onClick={addExtraCamera}>
+                      <Plus size={13} />
+                      Add Secondary Camera
+                    </button>
                   </div>
                 )}
 
