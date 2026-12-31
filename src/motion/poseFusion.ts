@@ -3,7 +3,9 @@ import { PoseFrame, PoseLandmark } from './types';
 export interface CameraSlotConfig {
   id: string;
   label: string;
+  sourceType?: 'device' | 'stream';
   deviceId: string;
+  streamUrl?: string;
   /** Horizontal camera angle in degrees around subject: 0 = front, +90 = right, -90 = left, 180 = back */
   angleDeg: number;
   enabled: boolean;
