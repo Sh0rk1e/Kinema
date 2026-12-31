@@ -58,6 +58,7 @@ const DEFAULT_SETTINGS: RetargetSettings = {
   smoothing: 0.58,
   confidenceThreshold: 0.45,
   motionScale: 1.0,
+  armDepthScale: 1.35,
   hipOffsetY: 0,
   showBones: false,
   showLandmarks3D: true,
@@ -1193,6 +1194,23 @@ export default function App() {
                       value={settings.motionScale}
                       onChange={(e) =>
                         updateSetting('motionScale', Number(e.target.value))
+                      }
+                    />
+                  </div>
+
+                  <div className="slider-row">
+                    <div className="slider-header">
+                      <span>Arm 3D Depth</span>
+                      <span className="slider-val">{settings.armDepthScale.toFixed(2)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2.5}
+                      step={0.05}
+                      value={settings.armDepthScale}
+                      onChange={(e) =>
+                        updateSetting('armDepthScale', Number(e.target.value))
                       }
                     />
                   </div>

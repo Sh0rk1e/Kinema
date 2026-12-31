@@ -336,17 +336,26 @@ export class MotionRetargeter {
 
     const visOk = (...indices: number[]) =>
       indices.every((i) => getVisibility(w[i]) >= thresh);
+    // Slightly more forgiving threshold for arms so they don't freeze in front of
+    // the avatar when sweeping sideways or partially behind the torso.
+    const armThresh = Math.min(thresh, 0.3);
+    const armVisOk = (...indices: number[]) =>
+      indices.every((i) => getVisibility(w[i]) >= armThresh);
 
     // Helper: orient a bone so its restWorldDir aligns with targetWorldDir
     const alignDirection = (
       key: RigBoneKey,
       from: THREE.Vector3,
       to: THREE.Vector3,
-      slerpFactor = alpha
+      slerpFactor = alpha,
+      depthScale = 1.0
     ) => {
       const data = restData[key];
       if (!data || !data.restWorldDir) return;
       _vDir.subVectors(to, from);
+      if (depthScale !== 1.0) {
+        _vDir.z *= depthScale;
+      }
       if (_vDir.lengthSq() < 1e-6) return;
       _vDir.normalize();
 
@@ -383,6 +392,18 @@ export class MotionRetargeter {
       pt(fromIdx, _vA);
       pt(toIdx, _vB);
       alignDirection(key, _vA, _vB, slerpFactor);
+    };
+
+    const alignArmBone = (
+      key: RigBoneKey,
+      fromIdx: number,
+      toIdx: number,
+      slerpFactor = alpha
+    ) => {
+      if (!armVisOk(fromIdx, toIdx)) return;
+      pt(fromIdx, _vA);
+      pt(toIdx, _vB);
+      alignDirection(key, _vA, _vB, slerpFactor, settings.armDepthScale ?? 1.35);
     };
 
     const hasTorsoLandmarks = visOk(L_HIP, R_HIP, L_SHOULDER, R_SHOULDER);
@@ -506,14 +527,14 @@ export class MotionRetargeter {
       }
     }
 
-    // --- 4. ARMS (always applied top-down so parent matrices are fresh) ---
-    alignBone('leftUpperArm', L_SHOULDER, L_ELBOW);
-    alignBone('leftLowerArm', L_ELBOW, L_WRIST);
-    alignBone('leftHand', L_WRIST, L_INDEX, alpha * 0.7);
+    // --- 4. ARMS (full 3D space with boosted Z-depth & top-down ordering) ---
+    alignArmBone('leftUpperArm', L_SHOULDER, L_ELBOW);
+    alignArmBone('leftLowerArm', L_ELBOW, L_WRIST);
+    alignArmBone('leftHand', L_WRIST, L_INDEX, alpha * 0.7);
 
-    alignBone('rightUpperArm', R_SHOULDER, R_ELBOW);
-    alignBone('rightLowerArm', R_ELBOW, R_WRIST);
-    alignBone('rightHand', R_WRIST, R_INDEX, alpha * 0.7);
+    alignArmBone('rightUpperArm', R_SHOULDER, R_ELBOW);
+    alignArmBone('rightLowerArm', R_ELBOW, R_WRIST);
+    alignArmBone('rightHand', R_WRIST, R_INDEX, alpha * 0.7);
 
     // --- 4b. HANDS & FINGERS (optional; only mapped rig bones are touched) ---
     const applyTrackedHand = (hand: HandTrack) => {

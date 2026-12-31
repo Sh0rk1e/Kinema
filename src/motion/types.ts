@@ -96,6 +96,7 @@ export interface RetargetSettings {
   smoothing: number;       // 0.0 (snappy) to 0.92 (very smooth)
   confidenceThreshold: number; // 0.0 to 1.0
   motionScale: number;     // multiplier for 3D space translation
+  armDepthScale: number;   // multiplier for arm Z-depth (forward/back in 3D space)
   hipOffsetY: number;      // vertical offset adjustment
   showBones: boolean;
   showLandmarks3D: boolean;
